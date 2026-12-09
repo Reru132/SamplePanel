@@ -801,6 +801,46 @@ public enum MusicalAnalyzer {
         let fluxSpanSec = sigFluxPeaks.count >= 2 ? Double(sigFluxPeaks.last! - sigFluxPeaks.first!) / fps : 0.0
         let fluxValid = fluxPeakIndices.count >= 3 && fluxStats.std > 0.020 && sigFluxPeaks.count >= 2 && fluxSpanSec >= 0.22
 
+        // Quantized-production onset cue: inter-onset intervals are scored against a
+        // 16th-note lattice. This phase-invariant pulse evidence complements the
+        // autocorrelation's periodic-repetition evidence during octave disambiguation.
+        let quantPeakThreshold = max(0.024, fluxStats.mean + 0.45 * fluxStats.std)
+        let quantPeakIndices = detectLocalPeaks(
+            cleanFlux, in: 0..<fluxFrames,
+            threshold: quantPeakThreshold,
+            minGap: max(1, Int(0.065 * fps))
+        )
+        var onsetObservations: [(time: Double, weight: Double)] = []
+        onsetObservations.reserveCapacity(min(64, quantPeakIndices.count))
+        for idx in quantPeakIndices {
+            let v = cleanFlux[idx]
+            guard v > 0 else { continue }
+            let y0 = idx > 0 ? cleanFlux[idx - 1] : v
+            let y2 = idx + 1 < fluxFrames ? cleanFlux[idx + 1] : v
+            onsetObservations.append((Double(idx) + parabolicPeakDelta(y0, v, y2), v))
+        }
+        onsetObservations.sort { $0.weight > $1.weight }
+        if onsetObservations.count > 64 { onsetObservations = Array(onsetObservations.prefix(64)) }
+        onsetObservations.sort { $0.time < $1.time }
+        if let maxOnsetW = onsetObservations.map(\.weight).max(), maxOnsetW > 1e-9 {
+            for i in onsetObservations.indices {
+                onsetObservations[i].weight = sqrt(onsetObservations[i].weight / maxOnsetW)
+            }
+        }
+        var onsetIntervals: [(length: Double, weight: Double)] = []
+        onsetIntervals.reserveCapacity((onsetObservations.count * (onsetObservations.count - 1)) / 2)
+        for i in onsetObservations.indices {
+            for j in (i + 1)..<onsetObservations.count {
+                onsetIntervals.append((
+                    onsetObservations[j].time - onsetObservations[i].time,
+                    sqrt(onsetObservations[i].weight * onsetObservations[j].weight)
+                ))
+            }
+        }
+        let onsetSpanSec = onsetObservations.count >= 2 ? (onsetObservations.last!.time - onsetObservations.first!.time) / fps : 0.0
+        let quantReliability = min(1.0, Double(onsetObservations.count) / 14.0) * min(1.0, onsetSpanSec / 1.6)
+        let quantValid = fluxValid && onsetObservations.count >= 5 && quantReliability > 0.20
+
         let sustainedThresh = max(1e-4, peakFrameRMS * 0.16)
         let sustainedCount = frameRMS.reduce(0) { $0 + ($1 >= sustainedThresh ? 1 : 0) }
         let sustainedFraction = Double(sustainedCount) / Double(max(1, fluxFrames))
@@ -1003,9 +1043,21 @@ public enum MusicalAnalyzer {
 
         let minLagD = Double(minLag), maxLagD = Double(maxLag)
 
+        func quantizedLatticeAlignment(forBPM bpm: Double) -> Double {
+            guard quantValid else { return 0.0 }
+            let subLag = max(1.0, (60.0 * fps / bpm) * 0.25)
+            var weighted = 0.0, totalW = 0.0
+            for interval in onsetIntervals {
+                let pos = interval.length / subLag
+                let err = abs(pos - pos.rounded())
+                weighted += interval.weight * cos(2.0 * .pi * err)
+                totalW += interval.weight
+            }
+            return totalW > 1e-9 ? max(0.0, weighted / totalW) : 0.0
+        }
+
         func evalAcoustic(_ bpm: Double) -> AcousticEval {
             let lag = 60.0 * fps / bpm
-
             var fluxScore = 0.0
             if fluxValid {
                 let full = harmonicComb(acfFlux, lag: lag, minLag: minLagD, maxLag: maxLag,
@@ -1218,9 +1270,17 @@ public enum MusicalAnalyzer {
                     let s4Low = (lagLow * 4.0 <= maxLagD) ? interpLag(acfFlux, lagF: lagLow * 4.0, maxValidLag: maxLag) : 0.0
                     let peaksPerBeatHigh = activeFluxPeakRate / (bHigh / 60.0)
 
+                    let latticeHigh = quantizedLatticeAlignment(forBPM: bHigh)
+                    let latticeLow = quantizedLatticeAlignment(forBPM: winner.bpm)
+                    let latticeOctaveSupport = latticeHigh >= 0.30
+                        && latticeHigh >= latticeLow * 1.45
+                        && latticeHigh - latticeLow >= 0.06
+                        && s1High >= 0.18
+                        && peaksPerBeatHigh >= 0.95
+
                     let isBarCollapse = s4High >= 0.58 && s4High >= s1Low * 1.55 && s4High >= s4Low * 0.80 && peaksPerBeatHigh >= 0.85
                     let isFastBeatGroove = s1High >= 0.55 && lm1High >= 0.50 && s4High >= 0.65 && peaksPerBeatHigh >= 0.95
-                    if isBarCollapse || isFastBeatGroove {
+                    if isBarCollapse || isFastBeatGroove || latticeOctaveSupport {
                         let chosen = refinedGridSnappedBPM(bHigh)
                         winner = scoreCandidate(chosen.bpm, eval: chosen.eval, minJointScore: winner.jointScore)
                     }

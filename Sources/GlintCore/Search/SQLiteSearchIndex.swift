@@ -694,9 +694,19 @@ public actor SQLiteSearchIndex {
         musical_analysis_version >= ? AND bpm IS NOT NULL AND (bpm_source IN ('embedded', 'midi')
         OR (bpm_source = 'filename' AND bpm_confidence >= \(AnalysisAuthority.authoritativeFilenameBPMConfidence)))
         """
-        guard queryInt64("SELECT 1 FROM file_metadata WHERE \(stale) AND ((\(authoritative)) OR bpm_source = 'analyzed') LIMIT 1;",
+        // The musical cache has one monotonic on-disk version but per-analyzer milestones.
+        // Never let a BPM fast-forward make a stale inferred key look current; authoritative
+        // or already-current keys are the only ones that can be carried forward with it.
+        let keyCanCarryForward = """
+        (musical_analysis_version >= \(FileMetadataRecord.currentKeyAnalysisVersion)
+        OR (key_tonic IS NOT NULL AND COALESCE(key_mode, '') IN ('major', 'minor')
+            AND (key_source IN ('embedded', 'midi')
+                 OR (key_source = 'filename' AND key_confidence >= \(AnalysisAuthority.authoritativeFilenameKeyConfidence)))))
+        """
+        let fastForwardable = "(\(authoritative)) AND \(keyCanCarryForward)"
+        guard queryInt64("SELECT 1 FROM file_metadata WHERE \(stale) AND ((\(fastForwardable)) OR bpm_source = 'analyzed') LIMIT 1;",
                          db: db, bind: { $0.int64(bpmVersion); $0.int64(rootVersion) }) != nil else { return false }
-        try withStatement("UPDATE file_metadata SET musical_analysis_version = ? WHERE \(stale) AND (\(authoritative));", db: db) { stmt in
+        try withStatement("UPDATE file_metadata SET musical_analysis_version = ? WHERE \(stale) AND \(fastForwardable);", db: db) { stmt in
             var b = SQLBinder(stmt: stmt); b.int64(bpmVersion); b.int64(bpmVersion); b.int64(rootVersion)
             try stepDone(stmt, db: db)
         }

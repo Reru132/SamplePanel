@@ -186,7 +186,7 @@ public enum AudioFeatureExtractor {
                     if len > 0, let pcmPtr {
                         vDSP_rmsqv(pcmPtr.advanced(by: startIdx), 1, &rms, vDSP_Length(len))
                     }
-                    var weight = max(0.02, rms)
+                    var weight = max(0.0, rms)
                     vDSP_vsma(scalars, 1, &weight, pooled, 1, &pooled, 1, vDSP_Length(dim))
                     totalWeight += weight
                     windowCount += 1
@@ -236,8 +236,9 @@ public enum AudioFeatureExtractor {
             throw FeatureExtractionError.emptyAudio
         }
 
-        let trimStart = leadingSilenceOffset(rawSamples, sampleRate: sampleRate)
-        let activeCount = rawSamples.count - trimStart
+        let activeRange = activeSampleRange(rawSamples, sampleRate: sampleRate)
+        let trimStart = activeRange.lowerBound
+        let activeCount = activeRange.count
         let minFrames = Int(ceil(sampleRate * minPaddedDuration))
         let targetFrames = max(activeCount, minFrames)
 
@@ -402,18 +403,27 @@ public enum AudioFeatureExtractor {
         return (samples, sr, totalSeconds)
     }
 
-    private static func leadingSilenceOffset(_ samples: [Float], sampleRate: Double) -> Int {
+    private static func activeSampleRange(_ samples: [Float], sampleRate: Double) -> Range<Int> {
         let threshold: Float = 0.001 // -60 dBFS
-        let minSkipFrames = Int(sampleRate * 0.015) // only trim if > 15ms of pure silence
-        let maxSkipFrames = min(samples.count, Int(sampleRate * 0.5))
+        let minSilentFrames = Int(sampleRate * 0.015)
+        let maxLeadFrames = min(samples.count, Int(sampleRate * 0.5))
         var firstActive = 0
-        while firstActive < maxSkipFrames && abs(samples[firstActive]) < threshold {
+        while firstActive < maxLeadFrames && abs(samples[firstActive]) < threshold {
             firstActive += 1
         }
-        if firstActive > minSkipFrames && firstActive < samples.count - 64 {
-            return firstActive
+        if firstActive <= minSilentFrames || firstActive >= samples.count - 64 { firstActive = 0 }
+
+        var lastActive = samples.count - 1
+        while lastActive > firstActive && abs(samples[lastActive]) < threshold {
+            lastActive -= 1
         }
-        return 0
+        let trailingSilent = samples.count - 1 - lastActive
+        var end = samples.count
+        if trailingSilent > minSilentFrames {
+            // Keep a short release-margin so cutting digital silence never truncates the audible tail.
+            end = min(samples.count, lastActive + Int(sampleRate * 0.025) + 1)
+        }
+        return firstActive..<max(firstActive, end)
     }
 
     // MARK: - Float16 Serialization (Native ARM64 vImage)

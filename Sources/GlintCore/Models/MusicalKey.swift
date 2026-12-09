@@ -566,13 +566,14 @@ private final class CoWBox<Value> {
 public struct FileMetadataRecord: Hashable, @unchecked Sendable {
     public static let currentMetadataVersion: Int = 2
     static let currentMIDIMetadataVersion: Int = 3
-    // Milestones within the shared musical cache version; a key upgrade does not age BPM or Root Note.
+    // Milestones within the shared monotonic musical cache version. Each analyzer compares
+    // only its own milestone, so refreshing one algorithm does not age unrelated results.
     static let rootAnalysisVersion = 2
-    static let bpmAnalysisVersion = 3
+    static let bpmAnalysisVersion = 5
     public static let currentKeyAnalysisVersion = 4
-    public static let currentMusicalAnalysisVersion = currentKeyAnalysisVersion
-    /// v2 = `-1 dBFS` peak-normalized `AudioFeaturePrint` (loudness-invariant across quiet and mastered samples).
-    public static let currentEmbeddingModelVersion: Int = 2
+    public static let currentMusicalAnalysisVersion = bpmAnalysisVersion
+    /// v3 = v2 plus active-region pooling; trailing digital silence no longer dilutes one-shot embeddings.
+    public static let currentEmbeddingModelVersion: Int = 3
 
     public struct Payload: Hashable, Sendable {
         public var path: String

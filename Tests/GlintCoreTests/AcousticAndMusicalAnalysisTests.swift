@@ -448,6 +448,16 @@ struct AcousticAndMusicalAnalysisTests {
         print("[FEATURE] loud_windows=\(embLoud.windowCount) quiet_windows=\(embQuiet.windowCount) cosine=\(dot)")
         #expect(dot >= 0.995, "Expected loudness-invariant cosine >= 0.995, got \(dot)")
 
+        // Active-region pooling: trailing digital silence must not dilute a one-shot embedding.
+        let oneShot = make808Kick(dur: 0.65, sustainHz: 32.703)
+        let paddedOneShot = oneShot + [Float](repeating: 0, count: Int(44100.0 * 2.0))
+        let embOneShot = try await AudioFeatureExtractor.extractEmbedding(fromMonoSamples: oneShot, sampleRate: 44100, session: session)
+        let embPadded = try await AudioFeatureExtractor.extractEmbedding(fromMonoSamples: paddedOneShot, sampleRate: 44100, session: session)
+        var padDot: Float = 0
+        for i in 0..<embOneShot.dimensions { padDot += embOneShot.vectorFloat32[i] * embPadded.vectorFloat32[i] }
+        #expect(embOneShot.windowCount == embPadded.windowCount)
+        #expect(padDot >= 0.995, "Expected padding-invariant cosine >= 0.995, got \(padDot)")
+
         // 2. End-to-end fused Pass 1 + Pass 2 background pipeline on neutral-named & filename-tagged samples
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glint_fused_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -825,7 +835,7 @@ struct AcousticAndMusicalAnalysisTests {
         #expect(MusicalAnalyzer.analyze(monoSamples: randHits, sampleRate: sr, fileDuration: 4.0).bpm == nil)
     }
 
-    @Test("Legacy v2 BPM maintenance remains separate from v4 key work and preserves other caches")
+    @Test("Legacy v2 BPM maintenance remains separate from key work and preserves other caches")
     func selectiveBPMCacheInvalidationPreservesUnaffectedCaches() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glint_bpm_v3_cache_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -887,7 +897,7 @@ struct AcousticAndMusicalAnalysisTests {
                     bpm: 127.6, bpmSource: .analyzed, bpmConfidence: 0.70,
                     musicalAnalysisStatus: .done, musicalAnalysisVersion: 2
                 ),
-                // Authoritative BPM fast-forwards to v3, but the v2 inferred key still needs v4.
+                // Authoritative BPM remains usable, but is not fast-forwarded while the v2 inferred key still needs current key analysis.
                 FileMetadataRecord(
                     path: taggedEntry.path, fileSize: taggedEntry.fileSize, mtime: taggedEntry.modificationTime,
                     duration: 3.75, sampleRate: 44100, channels: 1, formatLabel: "WAV",
@@ -915,7 +925,7 @@ struct AcousticAndMusicalAnalysisTests {
             try await index.upsertEmbeddings(v2Embeds)
         }
 
-        // Reopen under v4: run the historical BPM migration and queue the new key work.
+        // Reopen under the current milestones: run the BPM migration and queue stale key work.
         let reopened = try SQLiteSearchIndex(databaseURL: dbURL)
 
         // Embeddings & usage history MUST remain 100% untouched (zero purge, zero pending re-extraction!)
@@ -927,7 +937,7 @@ struct AcousticAndMusicalAnalysisTests {
 
         // The BPM migration must not stamp the inferred key as current or discard it.
         let taggedPre = await reopened.metadata(forPath: taggedEntry.path)
-        #expect(taggedPre?.musicalAnalysisVersion == 3)
+        #expect(taggedPre?.musicalAnalysisVersion == 2)
         #expect(taggedPre?.bpm == 128.0 && taggedPre?.bpmSource == .filename)
         #expect(taggedPre?.musicalKey == sentinelKey && taggedPre?.keySource == .analyzed)
 
