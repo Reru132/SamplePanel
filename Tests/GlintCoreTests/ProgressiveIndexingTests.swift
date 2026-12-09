@@ -207,6 +207,38 @@ struct ProgressiveIndexingTests {
         #expect(try await index.search(query: SearchQuery("kick"), activeLibraryIDs: [parentID]).count == 1)
     }
 
+
+    @Test("Stale progressive batches cannot resurrect externally deleted files")
+    func staleProgressiveBatchCannotResurrectDeletion() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libraryID = UUID()
+        let original = FileEntry(path: "/DeleteRace/Kick.wav", displayParentPath: "DeleteRace", libraryID: libraryID, libraryName: "Library", fileSize: 1024, modificationTime: 100)
+        try await index.syncLibrary(libraryID: libraryID, entries: [original])
+        let token = try await index.beginProgressiveScan(libraryID: libraryID)
+
+        try await index.applyFileDeltas(libraryID: libraryID, upserts: [], deletes: [original.path], retainingCachesUnder: [])
+        #expect(await index.fileCount(libraryID: libraryID) == 0)
+        #expect(try await index.ingestProgressiveScanBatch(token: token, libraryID: libraryID, entries: [original]) == false)
+        #expect(try await index.finishProgressiveScan(token: token, retainingCachesUnder: []) == false)
+        #expect(await index.fileCount(libraryID: libraryID) == 0)
+    }
+
+    @Test("Removing a library aborts its active progressive scan")
+    func removeLibraryAbortsProgressiveScan() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libraryID = UUID()
+        let entry = FileEntry(path: "/Removed/Kick.wav", displayParentPath: "Removed", libraryID: libraryID, libraryName: "Library", fileSize: 1024, modificationTime: 100)
+        try await index.syncLibrary(libraryID: libraryID, entries: [entry])
+        let token = try await index.beginProgressiveScan(libraryID: libraryID)
+
+        try await index.removeLibrary(libraryID: libraryID, retainingCachesUnder: [])
+        do {
+            _ = try await index.ingestProgressiveScanBatch(token: token, libraryID: libraryID, entries: [entry])
+            Issue.record("Expected removed library scan token to be invalid")
+        } catch {}
+        #expect(await index.fileCount(libraryID: libraryID) == 0)
+    }
+
     @Test("Changed progressive rows are queued for analysis again")
     func changedProgressiveRescanQueuesReanalysis() async throws {
         let index = try SQLiteSearchIndex(inMemory: true)

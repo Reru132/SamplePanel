@@ -291,7 +291,7 @@ public actor SQLiteSearchIndex {
     private struct ProgressiveScanState {
         let libraryID: UUID
         var remainingExisting: [String: ExistingFileSignature]
-        var externallyUpsertedPaths: Set<String> = []
+        var externallyMutatedPaths: Set<String> = []
         var upsertedCount = 0
     }
     private var activeProgressiveScans: [UUID: ProgressiveScanState] = [:]
@@ -787,7 +787,7 @@ public actor SQLiteSearchIndex {
 
         var changed: [FileEntry] = []
         for entry in scanned {
-            if scanState.externallyUpsertedPaths.contains(entry.path) { continue }
+            if scanState.externallyMutatedPaths.contains(entry.path) { continue }
             if let old = scanState.remainingExisting.removeValue(forKey: entry.path), Self.entry(entry, matches: old) {
                 continue
             }
@@ -854,7 +854,7 @@ public actor SQLiteSearchIndex {
             }
             try Task.checkCancellation()
         }
-        invalidateProgressiveScanPaths(upserts)
+        invalidateProgressiveScanPaths(upserts, removedPaths: removed)
         similarityGeneration &+= 1
     }
 
@@ -917,6 +917,9 @@ public actor SQLiteSearchIndex {
                 try Self.stepDone(stmt, db: db)
             }
             try pruneAnalysisCaches(paths: oldPaths.filter { path in !roots.contains { LibraryFolder.contains(path, under: $0) } }, db: db)
+        }
+        for (token, scanState) in activeProgressiveScans where scanState.libraryID == libraryID {
+            activeProgressiveScans.removeValue(forKey: token)
         }
         similarityGeneration &+= 1
     }
@@ -990,19 +993,21 @@ public actor SQLiteSearchIndex {
         }
     }
 
-    /// A successful upsert may represent a file recreated or reassigned after an in-progress scan
+    /// A successful upsert or deletion may represent a file recreated, reassigned, or removed after an in-progress scan
     /// passed its location. It must no longer be evidence of removal, and a batch produced before
     /// that upsert must not overwrite the newer ownership or file state.
-    private func invalidateProgressiveScanPaths(_ entries: [FileEntry], excluding scanToken: UUID? = nil) {
+    private func invalidateProgressiveScanPaths(_ entries: [FileEntry], removedPaths: [String] = [], excluding scanToken: UUID? = nil) {
         guard !activeProgressiveScans.isEmpty else { return }
-        for entry in entries where entry.isSupportedMusicFile {
+        func invalidate(_ path: String) {
             for token in Array(activeProgressiveScans.keys) where token != scanToken {
                 guard var scanState = activeProgressiveScans[token] else { continue }
-                scanState.remainingExisting.removeValue(forKey: entry.path)
-                scanState.externallyUpsertedPaths.insert(entry.path)
+                scanState.remainingExisting.removeValue(forKey: path)
+                scanState.externallyMutatedPaths.insert(path)
                 activeProgressiveScans[token] = scanState
             }
         }
+        for entry in entries where entry.isSupportedMusicFile { invalidate(entry.path) }
+        for path in removedPaths { invalidate(path) }
     }
 
     private func insertEntries(_ entries: [FileEntry], db: OpaquePointer) throws {
