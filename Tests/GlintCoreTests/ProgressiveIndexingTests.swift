@@ -186,6 +186,27 @@ struct ProgressiveIndexingTests {
         #expect(rows.count == 1 && rows[0].fileSize == 2048)
     }
 
+    @Test("Stale progressive batches cannot reclaim ownership after an interleaved parent upsert")
+    func staleProgressiveBatchCannotReclaimOwnership() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let parentID = UUID()
+        let childID = UUID()
+        let childEntry = FileEntry(path: "/Parent/Child/Kick.wav", displayParentPath: "Child", libraryID: childID, libraryName: "Child", fileSize: 1024, modificationTime: 100)
+        try await index.syncLibrary(libraryID: childID, entries: [childEntry])
+
+        let childToken = try await index.beginProgressiveScan(libraryID: childID)
+        let parentEntry = FileEntry(path: childEntry.path, displayParentPath: childEntry.displayParentPath, libraryID: parentID, libraryName: "Parent", fileSize: childEntry.fileSize, modificationTime: childEntry.modificationTime)
+        #expect(try await index.applyFileDeltas(libraryID: parentID, upserts: [parentEntry], deletes: [], retainingCachesUnder: []))
+        #expect(await index.fileCount(libraryID: parentID) == 1)
+
+        #expect(try await index.ingestProgressiveScanBatch(token: childToken, libraryID: childID, entries: [childEntry]) == false)
+        #expect(try await index.finishProgressiveScan(token: childToken, retainingCachesUnder: []) == false)
+        try await index.removeLibrary(libraryID: childID, retainingCachesUnder: ["/Parent"])
+        #expect(await index.fileCount(libraryID: parentID) == 1)
+        #expect(await index.fileCount(libraryID: childID) == 0)
+        #expect(try await index.search(query: SearchQuery("kick"), activeLibraryIDs: [parentID]).count == 1)
+    }
+
     @Test("Changed progressive rows are queued for analysis again")
     func changedProgressiveRescanQueuesReanalysis() async throws {
         let index = try SQLiteSearchIndex(inMemory: true)

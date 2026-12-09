@@ -291,6 +291,7 @@ public actor SQLiteSearchIndex {
     private struct ProgressiveScanState {
         let libraryID: UUID
         var remainingExisting: [String: ExistingFileSignature]
+        var externallyUpsertedPaths: Set<String> = []
         var upsertedCount = 0
     }
     private var activeProgressiveScans: [UUID: ProgressiveScanState] = [:]
@@ -786,6 +787,7 @@ public actor SQLiteSearchIndex {
 
         var changed: [FileEntry] = []
         for entry in scanned {
+            if scanState.externallyUpsertedPaths.contains(entry.path) { continue }
             if let old = scanState.remainingExisting.removeValue(forKey: entry.path), Self.entry(entry, matches: old) {
                 continue
             }
@@ -802,7 +804,7 @@ public actor SQLiteSearchIndex {
             }
             try Task.checkCancellation()
         }
-        invalidateProgressiveScanPaths(changed)
+        invalidateProgressiveScanPaths(changed, excluding: token)
         similarityGeneration &+= 1
         return true
     }
@@ -989,12 +991,16 @@ public actor SQLiteSearchIndex {
     }
 
     /// A successful upsert may represent a file recreated or reassigned after an in-progress scan
-    /// passed its location, so it must no longer be evidence of removal for that scan.
-    private func invalidateProgressiveScanPaths(_ entries: [FileEntry]) {
+    /// passed its location. It must no longer be evidence of removal, and a batch produced before
+    /// that upsert must not overwrite the newer ownership or file state.
+    private func invalidateProgressiveScanPaths(_ entries: [FileEntry], excluding scanToken: UUID? = nil) {
         guard !activeProgressiveScans.isEmpty else { return }
         for entry in entries where entry.isSupportedMusicFile {
-            for token in Array(activeProgressiveScans.keys) {
-                activeProgressiveScans[token]?.remainingExisting.removeValue(forKey: entry.path)
+            for token in Array(activeProgressiveScans.keys) where token != scanToken {
+                guard var scanState = activeProgressiveScans[token] else { continue }
+                scanState.remainingExisting.removeValue(forKey: entry.path)
+                scanState.externallyUpsertedPaths.insert(entry.path)
+                activeProgressiveScans[token] = scanState
             }
         }
     }
