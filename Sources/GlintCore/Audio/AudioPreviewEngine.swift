@@ -416,10 +416,36 @@ public final class AudioPreviewEngine: @unchecked Sendable {
             // measurement cache is policy-neutral and is only consulted again while matching is on.
             if changed { pcmCache.removeAll(); stretchedPCMCache.removeAll() }
             if changed && newValue, let activeAudio {
-                waveformQueue.async { [weak activeAudio] in
-                    activeAudio?.measureRetainedLoudnessAndPublish()
-                }
+                measureActiveAudioLoudness(activeAudio)
             }
+        }
+    }
+
+    private func measureActiveAudioLoudness(_ audio: StreamableStereoAudio) {
+        guard audio.rolling != nil else {
+            waveformQueue.async { [weak audio] in
+                audio?.measureRetainedLoudnessAndPublish()
+            }
+            return
+        }
+        let context: (request: AudioRequest, decision: TempoAdaptationDecision)? = state.withLock { s in
+            guard s.activeMedia.audioStream === audio, let entry = s.currentEntry else { return nil }
+            let decision: TempoAdaptationDecision
+            if case .adapted(let sourceBPM, let targetBPM, let rate) = s.currentTempoState {
+                decision = .stretch(sourceBPM: sourceBPM, targetBPM: targetBPM, rate: rate)
+            } else {
+                decision = .disabled
+            }
+            let requestID = s.playingRequestID ?? s.currentRequestID
+            let request = AudioRequest(entry: entry, metadata: s.currentEntryMetadata,
+                                       config: s.currentTempoConfig, decision: decision,
+                                       startNormalized: 0, autoPlay: true, id: requestID,
+                                       sampleRate: audio.sampleRate, fileKey: audio.cacheKey,
+                                       loudnessMatchingEnabled: true)
+            return (request, decision)
+        }
+        if let context {
+            startRollingLoudnessScan(for: context.request, decision: context.decision, audio: audio)
         }
     }
 

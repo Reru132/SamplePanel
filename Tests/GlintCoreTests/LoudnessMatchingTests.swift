@@ -421,6 +421,35 @@ struct LoudnessMatchingTests {
         #expect(maxError < 0.0001, "engine output max error \(maxError)")
     }
 
+    @Test("Enabling loudness matching during rolling playback starts a complete scan")
+    func rollingEngineEnableDuringPlaybackLoudnessScan() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glint-loudness-enable-active-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let entry = try writeToneWAV(url: dir.appendingPathComponent("long.wav"), amplitude: 0.05, seconds: 12)
+        let engine = AudioPreviewEngine(manualSampleRate: 48_000)
+        defer { engine.stopPlayback() }
+        engine.volume = 1
+        engine.preview(entry: entry, autoPlay: true)
+
+        let audioDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while engine.decodedAudioForTesting?.rolling == nil, ContinuousClock.now < audioDeadline {
+            try await Task.sleep(for: .microseconds(250))
+        }
+        let audio = try #require(engine.decodedAudioForTesting)
+        try #require(audio.rolling != nil)
+        #expect(audio.previewGain.load(ordering: .acquiring) == 1)
+
+        engine.isLoudnessMatchingEnabled = true
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        while !audio.hasFinalLoudnessMeasurement.load(ordering: .acquiring), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .microseconds(250))
+        }
+        let hasFinal = audio.hasFinalLoudnessMeasurement.load(ordering: .acquiring)
+        #expect(hasFinal)
+        #expect(audio.previewGain.load(ordering: .acquiring) > 1.8)
+    }
+
     @Test("Rolling engine playback receives a complete early scan instead of waiting for end-of-file")
     func rollingEngineEarlyLoudnessScan() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glint-loudness-scan-\(UUID().uuidString)")
