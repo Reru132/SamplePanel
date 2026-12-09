@@ -146,7 +146,6 @@ public final class LibraryManager: @unchecked Sendable {
         lock.unlock()
 
         reconcileAllLibraries()
-        analysisCoordinator.scheduleAnalysis()
     }
 
     public func stopMonitoring() {
@@ -296,6 +295,9 @@ public final class LibraryManager: @unchecked Sendable {
         while let batch = takePending(for: library.id, session: token) {
             if batch.requiresFullRescan { setStatus(.indexing(scannedCount: 0), for: library.id, session: token) }
             do {
+                defer {
+                    if batch.requiresFullRescan { analysisCoordinator.scheduleAnalysis() }
+                }
                 let result = try await reconcile(batch, in: library) { count in
                     if batch.requiresFullRescan, count % 500 == 0 {
                         self.setStatus(.indexing(scannedCount: count), for: library.id, session: token)
@@ -305,7 +307,6 @@ public final class LibraryManager: @unchecked Sendable {
                 if result.includesDescendants {
                     let total = await searchIndex.fileCount(libraryID: library.id)
                     setStatus(.idle(fileCount: total), for: library.id, session: token)
-                    if batch.requiresFullRescan { analysisCoordinator.scheduleAnalysis() }
                 }
             } catch is CancellationError {
                 return
@@ -378,6 +379,8 @@ public final class LibraryManager: @unchecked Sendable {
         let mayChangeOutline = batch.requiresFullRescan || observations.values.contains(.unknown)
         var complete: [String] = []
         var changed = false
+        analysisCoordinator.beginLibraryScan()
+        defer { analysisCoordinator.endLibraryScan() }
         defer {
             let event = LibraryFileChange(directories: complete, includesDescendants: true, mayChangeOutline: mayChangeOutline)
             publishReconciliation(event, indexChanged: changed, publishTree: !complete.isEmpty)

@@ -45,6 +45,37 @@ struct AnalysisQueueTests {
         try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
     }
 
+
+    @Test("Library scan gate defers scheduled analysis until scan completion")
+    func scanGateDefersAnalysis() async throws {
+        let dir = try directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let id = UUID()
+        let url = dir.appendingPathComponent("tuned.wav")
+        try wave(url)
+        let file = entry(url, id: id)
+        let index = try SQLiteSearchIndex(inMemory: true)
+        try await index.syncLibrary(libraryID: id, entries: [file])
+        let worker = coordinator(index, dir, id)
+        defer { worker.stop() }
+
+        worker.beginLibraryScan()
+        worker.scheduleAnalysis()
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await index.metadata(forPath: file.path) == nil)
+
+        worker.endLibraryScan()
+        var finished = false
+        for _ in 0..<40 {
+            if await index.metadata(forPath: file.path) != nil {
+                finished = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(finished)
+    }
+
     @Test("Missing head pages and invalid WAV do not prevent later analysis or reuse after reopen")
     func mixedBatch() async throws {
         let dir = try directory()

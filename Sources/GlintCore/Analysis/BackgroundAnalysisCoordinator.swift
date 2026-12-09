@@ -43,6 +43,8 @@ public final class BackgroundAnalysisCoordinator: @unchecked Sendable {
     private var isPanelVisible = false
     private var currentPhaseValue: BackgroundAnalysisPhase = .idle
     private var isStopped = false
+    private var activeScanCount = 0
+    private var scheduleAfterScans = false
 
     public init(
         searchIndex: SQLiteSearchIndex,
@@ -91,6 +93,26 @@ public final class BackgroundAnalysisCoordinator: @unchecked Sendable {
         }
     }
 
+    /// Progressive scans make rows visible before the scan finishes. Keep the heavy analysis
+    /// worker from competing with that scan; scan completion schedules the deferred pass.
+    public func beginLibraryScan() {
+        lock.withLock {
+            activeScanCount += 1
+            if workerTask != nil { scheduleAfterScans = true }
+            workerTask?.cancel()
+        }
+    }
+
+    public func endLibraryScan() {
+        let shouldSchedule = lock.withLock {
+            if activeScanCount > 0 { activeScanCount -= 1 }
+            guard activeScanCount == 0, scheduleAfterScans else { return false }
+            scheduleAfterScans = false
+            return true
+        }
+        if shouldSchedule { scheduleAnalysis() }
+    }
+
     /// Keep ownership of a cancelled worker until it has committed its completed batch and exited.
     public func scheduleAnalysis() {
         let phaseChanged = lock.withLock {
@@ -99,6 +121,10 @@ public final class BackgroundAnalysisCoordinator: @unchecked Sendable {
                 let changed = currentPhaseValue != .paused
                 currentPhaseValue = .paused
                 return changed
+            }
+            guard activeScanCount == 0 else {
+                scheduleAfterScans = true
+                return false
             }
             if workerTask != nil {
                 needsAnotherPass = true
