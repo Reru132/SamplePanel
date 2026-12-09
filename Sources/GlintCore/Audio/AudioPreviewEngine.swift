@@ -317,6 +317,8 @@ public final class AudioPreviewEngine: @unchecked Sendable {
 
     private let state = Mutex(SessionState())
     private let decodeQueue = DispatchQueue(label: "com.glint.audio.decode", qos: .userInteractive, attributes: .concurrent)
+    // Whole-file scans are serialized so rapid hover bursts cannot fan out CPU work.
+    private let waveformQueue = DispatchQueue(label: "com.glint.audio.waveform", qos: .userInitiated)
     private let midiPlayer = MIDIPlayer()
     private let renderer: AudioVoiceRenderer
     private let host: AudioOutputHost
@@ -775,7 +777,7 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                             _ = self.publishAudio(audio, sourceDuration: sourceDuration, wave: wave,
                                                   state: finalDecision.previewTempoState, start: start, request: req)
                             if wave == nil && isLong {
-                                self.decodeQueue.async { [weak self] in
+                                self.waveformQueue.async { [weak self] in
                                     self?.finishWaveform(for: audio, request: req, fromDisk: true)
                                 }
                             }

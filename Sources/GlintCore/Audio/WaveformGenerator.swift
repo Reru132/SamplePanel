@@ -132,53 +132,35 @@ public final class WaveformGenerator: @unchecked Sendable {
         let bins = max(16, binCount)
         var peaks = [Float](repeating: 0, count: bins)
         let channels = Int(format.channelCount)
-        let sequentialThreshold = AVAudioFramePosition(sampleRate * 20.0)
+        let chunkCapacity: AVAudioFrameCount = 16384
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkCapacity) else { return nil }
+        var framesRead: AVAudioFramePosition = 0
+        let framesPerBin = Double(totalFrames) / Double(bins)
 
-        if totalFrames <= sequentialThreshold {
-            let chunkCapacity: AVAudioFrameCount = 16384
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkCapacity) else { return nil }
-            var framesRead: AVAudioFramePosition = 0
-            let framesPerBin = Double(totalFrames) / Double(bins)
-
-            while framesRead < totalFrames {
-                if isCancelled() { return nil }
-                let toRead = AVAudioFrameCount(min(AVAudioFramePosition(chunkCapacity), totalFrames - framesRead))
-                buffer.frameLength = 0
-                do { try audioFile.read(into: buffer, frameCount: toRead) } catch { break }
-                let actual = Int(buffer.frameLength)
-                if actual == 0 { break }
-                if let chData = buffer.floatChannelData, channels > 0 {
-                    Self.accumulateBins(
-                        peaks: &peaks, left: chData[0], right: channels >= 2 ? chData[1] : nil,
-                        chunkLen: actual, globalFrame: framesRead, totalFrames: totalFrames, framesPerBin: framesPerBin
-                    )
+        // Read every frame sequentially. Sparse sampling misses short transients; sequential
+        // vectorized decoding makes the overview truthful without random-access decoder resets.
+        while framesRead < totalFrames {
+            if isCancelled() { return nil }
+            let toRead = AVAudioFrameCount(min(AVAudioFramePosition(chunkCapacity), totalFrames - framesRead))
+            buffer.frameLength = 0
+            do { try audioFile.read(into: buffer, frameCount: toRead) } catch { break }
+            let actual = Int(buffer.frameLength)
+            if actual == 0 { break }
+            if let chData = buffer.floatChannelData, channels > 0 {
+                Self.accumulateBins(
+                    peaks: &peaks, left: chData[0], right: channels >= 2 ? chData[1] : nil,
+                    chunkLen: actual, globalFrame: framesRead, totalFrames: totalFrames, framesPerBin: framesPerBin
+                )
+                if channels > 2 {
+                    for channel in 2..<channels {
+                        Self.accumulateBins(
+                            peaks: &peaks, left: chData[channel], right: nil,
+                            chunkLen: actual, globalFrame: framesRead, totalFrames: totalFrames, framesPerBin: framesPerBin
+                        )
+                    }
                 }
-                framesRead += AVAudioFramePosition(actual)
             }
-        } else {
-            let sampleSlice: AVAudioFrameCount = 2048
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: sampleSlice) else { return nil }
-            let stride = Double(totalFrames) / Double(bins)
-
-            for b in 0..<bins {
-                if isCancelled() { return nil }
-                let pos = min(totalFrames - 1, AVAudioFramePosition(Double(b) * stride))
-                let toRead = AVAudioFrameCount(min(AVAudioFramePosition(sampleSlice), totalFrames - pos))
-                audioFile.framePosition = pos
-                buffer.frameLength = 0
-                do { try audioFile.read(into: buffer, frameCount: toRead) } catch { continue }
-                let actual = Int(buffer.frameLength)
-                guard actual > 0, let chData = buffer.floatChannelData, channels > 0 else { continue }
-                var maxL: Float = 0
-                vDSP_maxmgv(chData[0], 1, &maxL, vDSP_Length(actual))
-                var binPeak = maxL
-                if channels >= 2 {
-                    var maxR: Float = 0
-                    vDSP_maxmgv(chData[1], 1, &maxR, vDSP_Length(actual))
-                    if maxR > binPeak { binPeak = maxR }
-                }
-                peaks[b] = min(1.0, binPeak)
-            }
+            framesRead += AVAudioFramePosition(actual)
         }
 
         let result = WaveformData(peaks: peaks, duration: duration)

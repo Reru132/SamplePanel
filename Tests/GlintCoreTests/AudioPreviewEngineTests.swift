@@ -30,6 +30,42 @@ struct AudioPreviewEngineTests {
         try file.write(from: buffer)
     }
 
+    private func writeImpulseWAV(
+        url: URL,
+        duration: Double,
+        sampleRate: Double = 48000,
+        channels: Int = 2,
+        impulses: [(frame: Int, channel: Int, amplitude: Float)]
+    ) throws {
+        let format: AVAudioFormat
+        if channels == 4 {
+            let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Quadraphonic)!
+            format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, interleaved: false, channelLayout: layout)
+        } else {
+            format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: AVAudioChannelCount(channels), interleaved: false)!
+        }
+        let frames = AVAudioFrameCount(sampleRate * duration)
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
+        buffer.frameLength = frames
+        for ch in 0..<channels {
+            buffer.floatChannelData![ch].update(repeating: 0, count: Int(frames))
+        }
+        for impulse in impulses where impulse.channel < channels && impulse.frame < Int(frames) {
+            buffer.floatChannelData![impulse.channel][impulse.frame] = impulse.amplitude
+        }
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: channels,
+            AVLinearPCMBitDepthKey: 24,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let file = try AVAudioFile(forWriting: url, settings: settings)
+        try file.write(from: buffer)
+    }
+
     @Test("LRUCache enforces bounded cost and evicts least-recently-used entries")
     func lruCacheEviction() {
         let cache = LRUCache<String, Int>(maxTotalCost: 100, maxCount: 10)
@@ -203,6 +239,95 @@ struct AudioPreviewEngineTests {
         } else {
             Issue.record("Expected .error for corrupted WAV, got \(engine.snapshot.content)")
         }
+    }
+
+    @Test("Long-file waveform scans every frame and captures transients outside former sparse windows")
+    func longWaveformCapturesTransientOutsideSparseWindows() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("glint_long_wave_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 30s at 48kHz / 240 bins is exactly 6,000 frames per bin. The former
+        // sparse path sampled only the first 2,048 frames of each bin.
+        let frame = 100 * 6_000 + 2_048
+        let wavURL = tmpDir.appendingPathComponent("long_transient.wav")
+        try writeImpulseWAV(url: wavURL, duration: 30.0, impulses: [
+            (frame: frame, channel: 0, amplitude: 0.93),
+            (frame: 1_439_999, channel: 1, amplitude: 0.61)
+        ])
+
+        let waveGen = WaveformGenerator()
+        let key = FileCacheKey(path: wavURL.path, fileSize: 1, mtime: 1)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let wave = try #require(waveGen.generateWaveform(for: wavURL, cacheKey: key, binCount: 240))
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        let uncachedKey = FileCacheKey(path: wavURL.path, fileSize: 1, mtime: 2)
+        let t1 = CFAbsoluteTimeGetCurrent()
+        let warmDecode = try #require(waveGen.generateWaveform(for: wavURL, cacheKey: uncachedKey, binCount: 240))
+        let warmDecodeMs = (CFAbsoluteTimeGetCurrent() - t1) * 1000.0
+
+        #expect(warmDecode == wave)
+        #expect(wave.peaks[100] > 0.9)
+        #expect(wave.peaks[99] == 0)
+        #expect(wave.peaks[101] == 0)
+        #expect(wave.peaks[239] > 0.6)
+
+        // Verify the production long-file path publishes the same exact peaks, not only the isolated generator.
+        let engine = AudioPreviewEngine()
+        engine.preview(entry: FileEntry(path: wavURL.path), autoPlay: false)
+        var publishedPeak: Float = 0
+        for _ in 0..<80 {
+            if case .audio(_, _, let published?) = engine.snapshot.content, published.peaks.count == 240 {
+                publishedPeak = published.peaks[100]
+                if publishedPeak > 0.9 { break }
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        engine.stopPlayback()
+        #expect(publishedPeak > 0.9)
+
+        print(String(format: "[BENCH] Exact waveform cold(30s 24-bit 48kHz stereo WAV)=%.3f ms, warm uncached decode=%.3f ms", elapsedMs, warmDecodeMs))
+    }
+
+    @Test("Long-file waveform cancellation never caches partial peaks")
+    func longWaveformCancellationDoesNotCachePartialPeaks() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("glint_wave_cancel_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let frame = 100 * 6_000 + 2_048
+        let wavURL = tmpDir.appendingPathComponent("cancel_long.wav")
+        try writeImpulseWAV(url: wavURL, duration: 30.0, impulses: [(frame: frame, channel: 0, amplitude: 0.93)])
+
+        let waveGen = WaveformGenerator()
+        let key = FileCacheKey(path: wavURL.path, fileSize: 1, mtime: 1)
+        var checks = 0
+        let cancelled = waveGen.generateWaveform(for: wavURL, cacheKey: key, binCount: 240) {
+            checks += 1
+            return checks >= 2
+        }
+        #expect(cancelled == nil)
+
+        let completed = try #require(waveGen.generateWaveform(for: wavURL, cacheKey: key, binCount: 240))
+        #expect(completed.peaks[100] > 0.9)
+    }
+
+    @Test("Long-file waveform includes channels beyond the stereo pair")
+    func longWaveformIncludesAdditionalChannels() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("glint_multichannel_wave_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let frame = 150 * 6_000 + 2_048
+        let wavURL = tmpDir.appendingPathComponent("long_multichannel.wav")
+        try writeImpulseWAV(url: wavURL, duration: 30.0, channels: 4, impulses: [(frame: frame, channel: 2, amplitude: 0.87)])
+
+        let waveGen = WaveformGenerator()
+        let key = FileCacheKey(path: wavURL.path, fileSize: 1, mtime: 1)
+        let wave = try #require(waveGen.generateWaveform(for: wavURL, cacheKey: key, binCount: 240))
+        #expect(wave.peaks[150] > 0.8)
+        #expect(wave.peaks[149] == 0)
+        #expect(wave.peaks[151] == 0)
     }
 
     @Test("Benchmark: Cold vs Warm Audio decode, Waveform vDSP, and AudioVoiceRenderer render latency")
