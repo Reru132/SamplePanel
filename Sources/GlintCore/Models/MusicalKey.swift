@@ -308,8 +308,12 @@ internal enum AnalysisAuthority {
     }
 
     static func hasCompletedRoot(_ meta: FileMetadataRecord?) -> Bool {
-        hasExactAuthoritativeRoot(meta) || hasCompleted(meta, since: FileMetadataRecord.rootAnalysisVersion,
-            preservingValueOnFailure: meta?.rootNoteSource == .analyzed && meta?.rootNote != nil)
+        if hasExactAuthoritativeRoot(meta) { return true }
+        guard let meta, meta.musicalAnalysisVersion >= FileMetadataRecord.rootAnalysisVersion else { return false }
+        if meta.musicalAnalysisStatus == .notApplicable, let duration = meta.duration,
+           duration >= minRootNoteDuration && duration < minMusicalAnalysisDuration { return true }
+        return hasCompleted(meta, since: FileMetadataRecord.rootAnalysisVersion,
+                            preservingValueOnFailure: meta.rootNoteSource == .analyzed && meta.rootNote != nil)
     }
 
     private static func hasCompleted(_ meta: FileMetadataRecord?, since version: Int, preservingValueOnFailure: Bool = false) -> Bool {
@@ -334,14 +338,12 @@ internal enum AnalysisAuthority {
         guard category == .audio, let meta else { return false }
         guard meta.musicalAnalysisStatus != .failed else { return false }
         if let dur = meta.duration, dur < minMusicalAnalysisDuration {
-            if dur >= minRootNoteDuration && meta.musicalKey == nil && !hasExactAuthoritativeRoot(meta) {
-                return meta.musicalAnalysisVersion < FileMetadataRecord.rootAnalysisVersion
-                    && meta.musicalAnalysisStatus == .pending
-            }
-            return false
+            return dur >= minRootNoteDuration && meta.musicalKey == nil && !hasCompletedRoot(meta)
+                && (meta.musicalAnalysisStatus != .notApplicable || meta.musicalAnalysisVersion > 0)
         }
         if meta.musicalAnalysisStatus == .notApplicable && meta.musicalAnalysisVersion > 0 { return false }
         return !hasCompletedBPM(meta) || !hasCompletedKey(meta)
+            || (!hasAuthoritativeKey(meta) && !hasCompletedRoot(meta))
     }
 
     static func needsOnDemandMusicalAnalysis(
@@ -399,10 +401,9 @@ internal enum AnalysisAuthority {
         if category == .audio, let m = freshMeta {
             if m.musicalAnalysisStatus == .failed {
                 musState = 2
-            } else if m.musicalAnalysisStatus == .done && (
-                (hasCompletedBPM(m) && hasCompletedKey(m))
-                    || ((m.duration ?? .infinity) < minMusicalAnalysisDuration && m.musicalAnalysisVersion >= FileMetadataRecord.rootAnalysisVersion)
-            ) {
+            } else if needsMusicalAnalysis(for: m, category: category) {
+                musState = 0
+            } else if m.musicalAnalysisStatus == .done {
                 musState = 1
             } else if m.musicalAnalysisStatus == .notApplicable && m.musicalAnalysisVersion > 0 {
                 musState = 3
@@ -495,15 +496,15 @@ internal enum AnalysisAuthority {
         }
 
         if commit.status != .notApplicable {
-            let keepBPM = existing.bpmSource == .embedded || existing.bpmSource == .midi
-                || commit.bpm == nil
-                || (existing.bpmSource == .filename && (existing.bpmConfidence ?? 0) >= authoritativeFilenameBPMConfidence)
-            if !keepBPM {
-                out.bpm = commit.bpm
+            if commit.status == .done && commit.rejectsAnalyzedBPM && existing.bpmSource == .analyzed {
+                out.bpm = nil
+                out.bpmSource = .none
+                out.bpmConfidence = nil
+                out.bpmConflictNote = nil
+            } else if let bpm = commit.bpm, !hasAuthoritativeBPM(existing) {
+                out.bpm = bpm
                 out.bpmSource = .analyzed
                 out.bpmConfidence = commit.bpmConfidence
-            }
-            if commit.bpm != nil && existing.bpmSource != .embedded && existing.bpmSource != .midi {
                 out.bpmConflictNote = commit.bpmConflictNote
             }
 
@@ -517,7 +518,8 @@ internal enum AnalysisAuthority {
         }
 
         // A key-only/legacy BPM refresh must not replace a completed Root Note or its confidence.
-        if !hasCompletedRoot(existing) {
+        // A BPM refresh of an authoritative key never attempts pitch estimation.
+        if !hasCompletedRoot(existing) && (commit.rootNote != nil || !hasAuthoritativeKey(existing)) {
             switch existing.rootNoteSource {
             case .embedded, .midi:
                 break
@@ -566,11 +568,12 @@ private final class CoWBox<Value> {
 public struct FileMetadataRecord: Hashable, @unchecked Sendable {
     public static let currentMetadataVersion: Int = 2
     static let currentMIDIMetadataVersion: Int = 3
-    // Milestones within the shared musical cache version; a key upgrade does not age BPM or Root Note.
-    static let rootAnalysisVersion = 2
-    static let bpmAnalysisVersion = 3
-    public static let currentKeyAnalysisVersion = 4
-    public static let currentMusicalAnalysisVersion = currentKeyAnalysisVersion
+    // Milestones in a shared version. v5 re-evaluates Root Note and Key; normal BPM
+    // estimates remain valid unless the new waveform model positively finds one event.
+    static let rootAnalysisVersion = 5
+    static let bpmAnalysisVersion = 6
+    public static let currentKeyAnalysisVersion = 6
+    public static let currentMusicalAnalysisVersion = max(bpmAnalysisVersion, rootAnalysisVersion, currentKeyAnalysisVersion)
     /// v2 = `-1 dBFS` peak-normalized `AudioFeaturePrint` (loudness-invariant across quiet and mastered samples).
     public static let currentEmbeddingModelVersion: Int = 2
 

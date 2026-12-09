@@ -119,6 +119,7 @@ public struct MusicalAnalysisCommitRecord: Sendable {
     public let rootNote: RootNote?
     public let rootNoteConfidence: Double?
     public let bpmConflictNote: String?
+    let rejectsAnalyzedBPM: Bool
     public let status: AnalysisStatus
     public let version: Int
     public let updatedAt: TimeInterval
@@ -133,6 +134,7 @@ public struct MusicalAnalysisCommitRecord: Sendable {
         rootNote: RootNote?,
         rootNoteConfidence: Double? = nil,
         bpmConflictNote: String? = nil,
+        rejectsAnalyzedBPM: Bool = false,
         status: AnalysisStatus,
         version: Int,
         updatedAt: TimeInterval = Date().timeIntervalSince1970,
@@ -146,6 +148,7 @@ public struct MusicalAnalysisCommitRecord: Sendable {
         self.rootNote = rootNote
         self.rootNoteConfidence = rootNoteConfidence
         self.bpmConflictNote = bpmConflictNote
+        self.rejectsAnalyzedBPM = rejectsAnalyzedBPM
         self.status = status
         self.version = version
         self.source = source
@@ -545,7 +548,7 @@ public actor SQLiteSearchIndex {
                 if purged || migrated {
                     try refreshAllAnalysisFlags(db: db)
                 } else {
-                    try queueStaleKeyProfiles(db: db)
+                    try queueStaleMusicalAnalysis(db: db)
                 }
             }
             return
@@ -687,8 +690,8 @@ public actor SQLiteSearchIndex {
 
     @discardableResult
     private static func migrateStaleBPMCacheIfNeeded(db: OpaquePointer) throws -> Bool {
-        let bpmVersion = Int64(FileMetadataRecord.bpmAnalysisVersion)
-        let rootVersion = Int64(FileMetadataRecord.rootAnalysisVersion)
+        let bpmVersion: Int64 = 3 // Historical v2 → v3 only; later generations never pre-clear BPM.
+        let rootVersion: Int64 = 2 // lower bound of the historical v2 → v3 BPM migration
         let stale = "musical_analysis_status = 'done' AND musical_analysis_version < ?"
         let authoritative = """
         musical_analysis_version >= ? AND bpm IS NOT NULL AND (bpm_source IN ('embedded', 'midi')
@@ -710,19 +713,34 @@ public actor SQLiteSearchIndex {
         return true
     }
 
-    /// Queue only the v4 key refresh. Keep the old key searchable until a new analysis
-    /// commits, and leave metadata, embeddings and other queue flags unchanged here.
-    private static func queueStaleKeyProfiles(db: OpaquePointer) throws {
+    /// Reopen just the stale musical jobs, leaving their searchable values in place
+    /// until a fresh commit. Mirror the duration/source gates in AnalysisAuthority.
+    private static func queueStaleMusicalAnalysis(db: OpaquePointer) throws {
+        let minRoot = AnalysisAuthority.minRootNoteDuration, minKey = AnalysisAuthority.minMusicalAnalysisDuration
+        let needsKey = """
+        m.musical_analysis_version < \(FileMetadataRecord.currentKeyAnalysisVersion)
+        AND (m.key_tonic IS NULL OR COALESCE(m.key_mode, '') NOT IN ('major', 'minor')
+          OR (m.key_source NOT IN ('embedded', 'midi') AND (m.key_source != 'filename'
+            OR COALESCE(m.key_confidence, 0) < \(AnalysisAuthority.authoritativeFilenameKeyConfidence))))
+        """
+        let needsBPM = """
+        m.musical_analysis_version < \(FileMetadataRecord.bpmAnalysisVersion)
+        AND (m.bpm IS NULL OR (m.bpm_source NOT IN ('embedded', 'midi') AND (m.bpm_source != 'filename'
+            OR COALESCE(m.bpm_confidence, 0) < \(AnalysisAuthority.authoritativeFilenameBPMConfidence))))
+        """
         let stale = """
-        f.category = 'audio' AND f.meta_ok = 1 AND f.mus_state = 1
+        f.category = 'audio' AND f.meta_ok = 1 AND f.mus_state IN (1, 3)
         AND EXISTS (
             SELECT 1 FROM file_metadata m WHERE m.path = f.path
-                AND m.musical_analysis_status = 'done'
-                AND m.musical_analysis_version < \(FileMetadataRecord.currentKeyAnalysisVersion)
-                AND (m.duration IS NULL OR m.duration >= \(AnalysisAuthority.minMusicalAnalysisDuration))
-                AND (m.key_tonic IS NULL OR COALESCE(m.key_mode, '') NOT IN ('major', 'minor')
-                     OR (m.key_source NOT IN ('embedded', 'midi') AND (m.key_source != 'filename'
-                         OR COALESCE(m.key_confidence, 0) < \(AnalysisAuthority.authoritativeFilenameKeyConfidence))))
+                AND (
+                    (m.musical_analysis_status = 'done' AND (m.duration IS NULL OR m.duration >= \(minKey))
+                        AND ((\(needsKey)) OR (\(needsBPM))))
+                    OR (m.musical_analysis_status IN ('done', 'notApplicable') AND m.musical_analysis_version > 0
+                        AND m.musical_analysis_version < \(FileMetadataRecord.rootAnalysisVersion)
+                        AND m.duration >= \(minRoot) AND m.duration < \(minKey) AND m.key_tonic IS NULL
+                        AND NOT (m.root_note_pc IS NOT NULL AND (m.root_note_source IN ('embedded', 'midi')
+                            OR (m.root_note_source = 'filename' AND m.root_note_octave IS NOT NULL))))
+                )
         )
         """
         let needsRefresh = try withStatement("SELECT 1 FROM files f WHERE \(stale) LIMIT 1;", db: db) { stmt in

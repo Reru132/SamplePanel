@@ -12,9 +12,9 @@ struct AnalysisQueueTests {
         return url
     }
 
-    private func wave(_ url: URL, silence: Bool = false) throws {
+    private func wave(_ url: URL, silence: Bool = false, duration: Double? = nil) throws {
         let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
-        let frames: AVAudioFrameCount = silence ? 88_200 : 22_050
+        let frames = AVAudioFrameCount((duration ?? (silence ? 2 : 0.5)) * format.sampleRate)
         let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
         buffer.frameLength = frames
         let pcm = try #require(buffer.floatChannelData?[0])
@@ -241,8 +241,8 @@ struct AnalysisQueueTests {
         #expect(await index.usageHistoryCount() == 1)
     }
 
-    @Test("v3 to v4 queues only old inferred/absent keys without discarding other indexed results")
-    func keyProfileMigration() async throws {
+    @Test("Musical refresh keeps cached results readable and queues only stale non-authoritative estimators")
+    func tonalAnalysisMigration() async throws {
         let dir = try directory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let db = dir.appendingPathComponent("key.sqlite"), id = UUID()
@@ -255,21 +255,37 @@ struct AnalysisQueueTests {
             ("weak", .filename, 0.89, 2, .done),
             ("embedded", .embedded, nil, 2, .done),
             ("strong", .filename, 0.90, 2, .done),
+            ("bpm-tagged", .analyzed, 0.88, 2, .done),
+            ("both-tagged", .embedded, nil, 2, .done),
+            ("current", .analyzed, 0.88, 2, .done),
+            ("stationary", .analyzed, 0.9, 2, .done),
             ("short", .none, nil, 0.5, .notApplicable),
+            ("short-absent", .none, nil, 0.5, .notApplicable),
+            ("short-tagged", .none, nil, 0.5, .notApplicable),
+            ("short-current", .none, nil, 0.5, .notApplicable),
+            ("too-short", .none, nil, 0.2, .notApplicable),
             ("corrupt", .analyzed, 0.8, 2, .done)
         ]
         var rows: [FileMetadataRecord] = [], entries: [FileEntry] = []
         for (name, source, confidence, duration, status) in fixtures {
             let url = dir.appendingPathComponent("\(name).wav")
             if name == "corrupt" { try Data("corrupt audio".utf8).write(to: url) }
-            else { try wave(url, silence: duration == 2) }
+            else { try wave(url, silence: duration == 2 && name != "stationary", duration: duration) }
             let e = entry(url, id: id)
             entries.append(e)
+            let authoritativeBPM = name == "both-tagged" || name == "bpm-tagged"
+            let version = switch name {
+            case "current": FileMetadataRecord.currentMusicalAnalysisVersion
+            case "strong", "bpm-tagged", "both-tagged", "short-current": 5
+            default: 4
+            }
             rows.append(FileMetadataRecord(path: e.path, fileSize: e.fileSize, mtime: e.modificationTime,
-                duration: duration, title: name, bpm: 137.6, bpmSource: .analyzed, bpmConfidence: 0.71,
+                duration: duration, title: name, bpm: 137.6, bpmSource: authoritativeBPM ? .embedded : .analyzed, bpmConfidence: 0.71,
                 bpmConflictNote: "fixture", musicalKey: source == .none ? nil : legacyKey, keySource: source, keyConfidence: confidence,
-                rootNote: root, rootNoteSource: .analyzed, rootNoteConfidence: 0.92,
-                musicalAnalysisStatus: status, musicalAnalysisVersion: 3))
+                rootNote: name == "short-absent" ? nil : root,
+                rootNoteSource: name == "short-absent" ? .none : (name == "short-tagged" ? .filename : .analyzed),
+                rootNoteConfidence: name == "short-absent" ? nil : 0.92,
+                musicalAnalysisStatus: status, musicalAnalysisVersion: version))
         }
         do {
             let old = try SQLiteSearchIndex(databaseURL: db)
@@ -281,15 +297,17 @@ struct AnalysisQueueTests {
                     modelVersion: FileMetadataRecord.currentEmbeddingModelVersion, dimensions: 512, vectorFloat16Data: vector, status: .done)
             }
         }
-        // In v3 these long .done rows all had a materialized 'done' flag.
-        try sqlite(db, "UPDATE files SET mus_state = 1 WHERE name <> 'short.wav';")
+        // Simulate materialized flags before migration, including v5 Root-only completions.
+        try sqlite(db, "UPDATE files SET mus_state = CASE WHEN name LIKE 'short%' OR name = 'too-short.wav' THEN 3 ELSE 1 END;")
         try sqlite(db, "CREATE TRIGGER reject_key_queue BEFORE UPDATE OF mus_state ON files BEGIN SELECT RAISE(ABORT, 'injected'); END;")
         #expect(throws: SearchIndexError.self) { _ = try SQLiteSearchIndex(databaseURL: db) }
         try sqlite(db, "DROP TRIGGER reject_key_queue;")
         let index = try SQLiteSearchIndex(databaseURL: db)
         #expect(await index.schemaVersion() == 7)
         let pending = await index.pendingMusicalAnalysisEntries(activeLibraryIDs: [id])
-        #expect(Set(pending.map(\.name)) == ["inferred.wav", "absent.wav", "weak.wav", "corrupt.wav"])
+        #expect(Set(pending.map(\.name)) == ["inferred.wav", "absent.wav", "weak.wav", "stationary.wav",
+                                          "embedded.wav", "strong.wav", "bpm-tagged.wav",
+                                          "short.wav", "short-absent.wav", "corrupt.wav"])
         for row in rows { #expect(await index.metadata(forPath: row.path) == row) }
         #expect(await index.pendingEmbeddingEntries(activeLibraryIDs: [id]).isEmpty)
         // Opening again while work is pending must not rewrite any of the files.
@@ -305,22 +323,47 @@ struct AnalysisQueueTests {
         #expect(await index.pendingMusicalAnalysisEntries(activeLibraryIDs: [id]).isEmpty)
         for row in rows {
             let refreshed = try #require(await index.metadata(forPath: row.path))
-            #expect(refreshed.bpm == row.bpm && refreshed.bpmSource == row.bpmSource && refreshed.bpmConfidence == row.bpmConfidence)
-            #expect(refreshed.bpmConflictNote == row.bpmConflictNote)
-            #expect(refreshed.rootNote == row.rootNote && refreshed.rootNoteSource == row.rootNoteSource && refreshed.rootNoteConfidence == row.rootNoteConfidence)
             #expect(await index.embeddingVectorRecord(forPath: row.path)?.data == vector)
+            let current = FileMetadataRecord.currentMusicalAnalysisVersion
+            if row.title == "stationary" {
+                #expect(refreshed.bpm == nil && refreshed.bpmSource == MetadataSource.none)
+                #expect(refreshed.bpmConfidence == nil && refreshed.bpmConflictNote == nil)
+            } else {
+                #expect(refreshed.bpm == row.bpm && refreshed.bpmSource == row.bpmSource && refreshed.bpmConfidence == row.bpmConfidence)
+                #expect(refreshed.bpmConflictNote == row.bpmConflictNote)
+            }
             switch row.title {
             case "inferred", "absent", "weak":
-                #expect(refreshed.musicalAnalysisVersion == FileMetadataRecord.currentKeyAnalysisVersion)
+                #expect(refreshed.musicalAnalysisVersion == current)
                 #expect(refreshed.musicalKey == nil && refreshed.keySource == MetadataSource.none)
+                #expect(refreshed.rootNote == nil && refreshed.rootNoteConfidence == nil)
+            case "short", "short-absent", "stationary":
+                #expect(refreshed.musicalAnalysisVersion == current)
+                #expect(refreshed.musicalAnalysisStatus == row.musicalAnalysisStatus)
+                #expect(refreshed.musicalKey == nil && refreshed.rootNote?.midiNote == 36 && refreshed.rootNoteSource == .analyzed)
+            case "embedded", "strong", "bpm-tagged":
+                #expect(refreshed.musicalAnalysisVersion == current)
+                #expect(refreshed.rootNote == row.rootNote && refreshed.rootNoteConfidence == row.rootNoteConfidence)
+                if row.title == "bpm-tagged" {
+                    #expect(refreshed.musicalKey == nil && refreshed.keySource == MetadataSource.none)
+                } else {
+                    #expect(refreshed.musicalKey == row.musicalKey && refreshed.keySource == row.keySource)
+                }
             case "corrupt":
-                #expect(refreshed.musicalAnalysisStatus == .failed && refreshed.musicalAnalysisVersion == 3)
+                #expect(refreshed.musicalAnalysisStatus == .failed && refreshed.musicalAnalysisVersion == 4)
                 #expect(refreshed.musicalKey == row.musicalKey && refreshed.keyConfidence == row.keyConfidence)
+                #expect(refreshed.rootNote == row.rootNote && refreshed.rootNoteConfidence == row.rootNoteConfidence)
                 #expect(refreshed.needsOnDemandMusicalAnalysis(category: .audio, featureStatus: .done))
             default:
                 #expect(refreshed == row)
             }
         }
+        // Nothing is eligible again, even after a reopen or an explicit inspector request.
+        let reopened = try SQLiteSearchIndex(databaseURL: db)
+        #expect(await reopened.pendingMusicalAnalysisEntries(activeLibraryIDs: [id]).isEmpty)
+        let short = try #require(entries.first { $0.name == "short.wav" })
+        let cachedShort = try #require(await reopened.metadata(forPath: short.path))
+        #expect(await coordinator(reopened, dir, id).analyzeFileOnDemand(short, includeEmbedding: false) == cachedShort)
         #expect(await index.usageStats(forPath: rows[0].path)?.useCount == 1)
     }
 

@@ -266,7 +266,8 @@ public final class BackgroundAnalysisCoordinator: @unchecked Sendable {
             return MusicalAnalysisCommitRecord(path: source.path, bpm: result.bpm, bpmConfidence: result.bpmConfidence,
                                                musicalKey: result.musicalKey, keyConfidence: result.keyConfidence,
                                                rootNote: result.rootNote, rootNoteConfidence: result.rootNoteConfidence,
-                                               bpmConflictNote: result.bpmConflictNote, status: result.status,
+                                               bpmConflictNote: result.bpmConflictNote,
+                                               rejectsAnalyzedBPM: result.rejectsAnalyzedBPM, status: result.status,
                                                version: FileMetadataRecord.currentMusicalAnalysisVersion, updatedAt: now, source: source)
         }
         let loaded: (samples: [Float], sampleRate: Double, fileDuration: TimeInterval)

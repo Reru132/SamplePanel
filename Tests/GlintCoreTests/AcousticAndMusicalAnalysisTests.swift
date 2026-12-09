@@ -423,6 +423,38 @@ struct AcousticAndMusicalAnalysisTests {
         #expect(noiseRes.bpm == nil && noiseRes.musicalKey == nil && noiseRes.rootNote == nil)
     }
 
+    @Test("Waveform recurrence separates one sustained note from repeated attacks")
+    func notePeriodIsNotBeatPeriod() throws {
+        let rate = 44_100.0
+        func tone(_ t: Double) -> Double {
+            let phase = 2 * Double.pi * 110 * t
+            return 0.25 * (sin(phase) + 0.75 * sin(2 * phase) + 0.42 * sin(3 * phase))
+        }
+        let sustained = (0..<Int(3 * rate)).map { i -> Float in
+            let t = Double(i) / rate
+            return Float(tone(t) * min(1, t / 0.01) * exp(-t / 2.0) * (0.7 + 0.3 * cos(4 * .pi * t)))
+        }
+        let single = MusicalAnalyzer.analyze(monoSamples: sustained, sampleRate: rate, fileDuration: 3)
+        #expect(single.rootNote?.midiNote == 45 && single.musicalKey == nil)
+        #expect(single.bpm == nil && single.rejectsAnalyzedBPM)
+
+        let wrongDuration = MusicalAnalyzer.analyze(monoSamples: sustained, sampleRate: rate, fileDuration: 24)
+        #expect(!wrongDuration.rejectsAnalyzedBPM) // representative excerpts are not evidence of a single event
+        let meta = FileMetadataRecord(path: "/fixture.wav", bpm: 120, bpmSource: .embedded)
+        let tagged = MusicalAnalyzer.analyze(monoSamples: sustained, sampleRate: rate, fileDuration: 3, existingMetadata: meta)
+        #expect(!tagged.rejectsAnalyzedBPM)
+
+        let repeated = (0..<Int(4 * rate)).map { i -> Float in
+            let t = (Double(i) / rate).truncatingRemainder(dividingBy: 0.5)
+            return t < 0.32 ? Float(tone(t) * min(1, t / 0.01) * exp(-t / 0.09)) : 0
+        }
+        let loop = MusicalAnalyzer.analyze(monoSamples: repeated, sampleRate: rate, fileDuration: 4)
+        #expect(!loop.rejectsAnalyzedBPM)
+        let bpm = try #require(loop.bpm)
+        #expect(abs(bpm - 120) <= 1)
+        #expect(loop.musicalKey == nil)
+    }
+
     private func currentPhysFootprintMB() -> Double {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size) / 4
@@ -777,6 +809,13 @@ struct AcousticAndMusicalAnalysisTests {
         let leadRes = MusicalAnalyzer.analyze(monoSamples: leadTrap, sampleRate: sr, fileDuration: Double(leadTrap.count) / sr)
         #expect(leadRes.bpm != nil && abs(leadRes.bpm! - 128.0) <= 0.5, "Leading silence trap pulled 128 to \(String(describing: leadRes.bpm))")
 
+        // Both margins can occur together after export. The resulting 4 s file length
+        // still must not outweigh the periodic evidence at 128 BPM.
+        let padded = [Float](repeating: 0, count: Int(sr * 0.11)) + tight128
+            + [Float](repeating: 0, count: Int(sr * 0.14))
+        let paddedResult = MusicalAnalyzer.analyze(monoSamples: padded, sampleRate: sr, fileDuration: Double(padded.count) / sr)
+        #expect(paddedResult.bpm.map { abs($0 - 128) <= 0.5 } == true)
+
         // 2. Acoustic vs fileDuration conflict: 124 BPM loop cropped to exact 128 BPM length (3.75s) -> trust acoustics (~124 BPM)!
         let conflict124 = Array(makeDrumLoop(sr: sr, bpm: 124.0, bars: 4).prefix(Int(sr * 3.75)))
         let conflictRes = MusicalAnalyzer.analyze(monoSamples: conflict124, sampleRate: sr, fileDuration: 3.75)
@@ -825,7 +864,7 @@ struct AcousticAndMusicalAnalysisTests {
         #expect(MusicalAnalyzer.analyze(monoSamples: randHits, sampleRate: sr, fileDuration: 4.0).bpm == nil)
     }
 
-    @Test("Legacy v2 BPM maintenance remains separate from v4 key work and preserves other caches")
+    @Test("Legacy v2 BPM maintenance remains separate from the tonal refresh and preserves embeddings")
     func selectiveBPMCacheInvalidationPreservesUnaffectedCaches() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glint_bpm_v3_cache_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -887,7 +926,7 @@ struct AcousticAndMusicalAnalysisTests {
                     bpm: 127.6, bpmSource: .analyzed, bpmConfidence: 0.70,
                     musicalAnalysisStatus: .done, musicalAnalysisVersion: 2
                 ),
-                // Authoritative BPM fast-forwards to v3, but the v2 inferred key still needs v4.
+                // Authoritative BPM fast-forwards to v3, but the v2 inferred key still needs v5.
                 FileMetadataRecord(
                     path: taggedEntry.path, fileSize: taggedEntry.fileSize, mtime: taggedEntry.modificationTime,
                     duration: 3.75, sampleRate: 44100, channels: 1, formatLabel: "WAV",
@@ -895,7 +934,7 @@ struct AcousticAndMusicalAnalysisTests {
                     musicalKey: sentinelKey, keySource: .analyzed, keyConfidence: 0.81,
                     musicalAnalysisStatus: .done, musicalAnalysisVersion: 2
                 ),
-                // Short 808 one-shot: v2 analyzed RootNote `C1`, status `.notApplicable` -> untouched!
+                // Short 808 one-shot: keep its cached root visible until tonal reanalysis.
                 FileMetadataRecord(
                     path: subEntry.path, fileSize: subEntry.fileSize, mtime: subEntry.modificationTime,
                     duration: 0.65, sampleRate: 44100, channels: 1, formatLabel: "WAV",
@@ -915,7 +954,7 @@ struct AcousticAndMusicalAnalysisTests {
             try await index.upsertEmbeddings(v2Embeds)
         }
 
-        // Reopen under v4: run the historical BPM migration and queue the new key work.
+        // Reopen under v5: run the historical BPM migration and queue tonal work.
         let reopened = try SQLiteSearchIndex(databaseURL: dbURL)
 
         // Embeddings & usage history MUST remain 100% untouched (zero purge, zero pending re-extraction!)
@@ -943,12 +982,12 @@ struct AcousticAndMusicalAnalysisTests {
         let subPre = await reopened.metadata(forPath: subEntry.path)
         #expect(subPre?.rootNote == sentinelRoot && subPre?.rootNoteSource == .analyzed)
 
-        // All three long clips need a key attempt, but the sub one-shot doesn't.
+        // The three long clips need a key attempt, and the sub one-shot needs only a root attempt.
         let pendingPre = await reopened.pendingMusicalAnalysisEntries(activeLibraryIDs: [libID], limit: 16)
-        #expect(Set(pendingPre.map(\.path)) == Set([padEntry.path, drumsEntry.path, taggedEntry.path]))
+        #expect(Set(pendingPre.map(\.path)) == Set(allEntries.map(\.path)))
         let summaryPre = await reopened.analysisProgressSummary(activeLibraryIDs: [libID])
         #expect(summaryPre.embeddingsReadyCount == 4)
-        #expect(summaryPre.musicalPendingCount == 3)
+        #expect(summaryPre.musicalPendingCount == 4)
         #expect(summaryPre.musicalAnalyzedCount == 0)
 
         // BPM v2 results are upgraded where needed; old key attempts are replaced in the same pass.
@@ -973,6 +1012,10 @@ struct AcousticAndMusicalAnalysisTests {
         let drumsPost = await reopened.metadata(forPath: drumsEntry.path)
         #expect(drumsPost?.bpm == 128.0 && drumsPost?.bpmSource == .analyzed)
         #expect(drumsPost?.musicalAnalysisVersion == FileMetadataRecord.currentMusicalAnalysisVersion)
+        let subPost = await reopened.metadata(forPath: subEntry.path)
+        #expect(subPost?.rootNote?.midiNote == 24 && subPost?.rootNoteSource == .analyzed)
+        #expect(subPost?.musicalAnalysisStatus == .notApplicable)
+        #expect(subPost?.musicalAnalysisVersion == FileMetadataRecord.currentMusicalAnalysisVersion)
 
         // Embeddings still contain exact sentinel bytes (never regenerated!) and zero pending musical items remain
         for e in allEntries {
@@ -981,6 +1024,7 @@ struct AcousticAndMusicalAnalysisTests {
         let summaryPost = await reopened.analysisProgressSummary(activeLibraryIDs: [libID])
         #expect(summaryPost.musicalPendingCount == 0)
         #expect(summaryPost.musicalAnalyzedCount == 3)
+        #expect(summaryPost.musicalNotApplicableCount == 1)
         #expect(summaryPost.embeddingsReadyCount == 4)
     }
 }

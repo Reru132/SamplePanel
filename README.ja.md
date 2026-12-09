@@ -36,3 +36,5 @@ Xcode 27.2 以降のフルインストールと Swift 6.4 以降が必要です�
 Reru が自身の音楽制作環境に合わせて個人で開発したツールです。Reru が設計方針の決定と実機での確認を担当し、実装は AI コーディングエージェントが行いました。
 
 [MIT ライセンス](LICENSE) · [実装とアセットの来歴（英語）](docs/copyright-provenance.md)
+
+[音楽解析 v6：PR #1 との比較・統合記録](docs/analysis-integration.md)

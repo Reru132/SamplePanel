@@ -6,6 +6,8 @@ public struct MusicalAnalysisOutcome: Equatable, Sendable {
     public let bpm: Double?
     public let bpmConfidence: Double?
     public let bpmConflictNote: String?
+    /// A positive single-event finding may supersede a previous DSP tempo; nil BPM alone does not.
+    let rejectsAnalyzedBPM: Bool
     public let musicalKey: MusicalKey?
     public let keyConfidence: Double?
     public let rootNote: RootNote?
@@ -16,6 +18,7 @@ public struct MusicalAnalysisOutcome: Equatable, Sendable {
         bpm: Double? = nil,
         bpmConfidence: Double? = nil,
         bpmConflictNote: String? = nil,
+        rejectsAnalyzedBPM: Bool = false,
         musicalKey: MusicalKey? = nil,
         keyConfidence: Double? = nil,
         rootNote: RootNote? = nil,
@@ -25,6 +28,7 @@ public struct MusicalAnalysisOutcome: Equatable, Sendable {
         self.bpm = bpm
         self.bpmConfidence = bpmConfidence
         self.bpmConflictNote = bpmConflictNote
+        self.rejectsAnalyzedBPM = rejectsAnalyzedBPM
         self.musicalKey = musicalKey
         self.keyConfidence = keyConfidence
         self.rootNote = rootNote
@@ -33,16 +37,10 @@ public struct MusicalAnalysisOutcome: Equatable, Sendable {
     }
 }
 
-/// Fast Pure Swift + Accelerate (`vDSP`/`vForce`) BPM, Musical Key, and Root Pitch analyzer
-/// (~0.7–2.5 ms/file, 0 MB retained RAM, macOS 27+).
-///
-/// 1. **BPM**: Decimated 1024-pt STFT extracting synchronized transient spectral flux, low+mid accent flux,
-///    deferred/vectorized 36-band harmonic change novelty, and smoothed log-RMS pumping envelope ->
-///    regularized extended-lag SIMD autocorrelation -> bar-aware harmonic comb -> Grid vs Non-Grid
-///    mixture fusion -> 2:1 octave disambiguation -> phase coherence & half-span stability checks.
-/// 2. **RootNote**: Exact SIMD `vDSP_conv` YIN CMNDF on rate-normalized audio (down to 27 Hz / A0).
-/// 3. **MusicalKey**: Rate-normalized 4096-pt parabolic-interpolated dual-register HPCP chroma matched
-///    against pre-normalized 24-key profiles, protected by percussive/noise anti-hallucination gates.
+/// On-device BPM, musical key and root pitch analysis using Accelerate.
+/// Rhythm uses novelty autocorrelation and a loop-length prior. A shared low-rate
+/// signal resolves the fundamental by pooled waveform recurrence and musical key
+/// by chroma of spectral peaks after attenuation of explained overtones.
 public enum MusicalAnalyzer {
     public static let minDurationForRootPitch: TimeInterval = AnalysisAuthority.minRootNoteDuration
     public static let minDurationForBPM: TimeInterval = AnalysisAuthority.minMusicalAnalysisDuration
@@ -129,7 +127,7 @@ public enum MusicalAnalyzer {
             self.log2n = log2n
             self.setup = setup
             self.window = chosen.1
-            self.slab = [Float](unsafeUninitializedCapacity: total) { _, c in c = total }
+            self.slab = [Float](repeating: 0, count: total)
         }
 
         struct Runner {
@@ -144,10 +142,11 @@ public enum MusicalAnalyzer {
             let mags: UnsafeMutablePointer<Float>
 
             @inline(__always)
-            func computePowerSpectrum(of frame: UnsafePointer<Float>) -> UnsafeMutablePointer<Float> {
-                vDSP_vmul(frame, 1, window, 1, tmp, 1, vDSP_Length(size))
+            func computePowerSpectrum(of frame: UnsafePointer<Float>, windowed: Bool = true) -> UnsafeMutablePointer<Float> {
+                if windowed { vDSP_vmul(frame, 1, window, 1, tmp, 1, vDSP_Length(size)) }
                 var sc = DSPSplitComplex(realp: re, imagp: im)
-                let tmpComplex = UnsafeRawPointer(tmp).assumingMemoryBound(to: DSPComplex.self)
+                let data = windowed ? UnsafePointer(tmp) : frame
+                let tmpComplex = UnsafeRawPointer(data).assumingMemoryBound(to: DSPComplex.self)
                 vDSP_ctoz(tmpComplex, 2, &sc, 1, vDSP_Length(half))
                 vDSP_fft_zrip(setup, &sc, 1, log2n, FFTDirection(FFT_FORWARD))
                 vDSP_zvmags(&sc, 1, mags, 1, vDSP_Length(half))
@@ -179,14 +178,14 @@ public enum MusicalAnalyzer {
         from meta: FileMetadataRecord?,
         status: AnalysisStatus,
         preserveKey: Bool = true, defaultKeyConfidence: Double? = nil,
-        rootOverride: (RootNote, Double?)? = nil
+        preserveRoot: Bool = true
     ) -> MusicalAnalysisOutcome {
         let key = preserveKey ? meta?.musicalKey : nil
         return MusicalAnalysisOutcome(
             musicalKey: key,
             keyConfidence: key == nil ? nil : (meta?.keyConfidence ?? defaultKeyConfidence),
-            rootNote: rootOverride?.0 ?? meta?.rootNote,
-            rootNoteConfidence: rootOverride?.1 ?? meta?.rootNoteConfidence,
+            rootNote: preserveRoot ? meta?.rootNote : nil,
+            rootNoteConfidence: preserveRoot ? meta?.rootNoteConfidence : nil,
             status: status
         )
     }
@@ -204,14 +203,16 @@ public enum MusicalAnalyzer {
             if dur < minDurationForRootPitch {
                 return MusicalAnalysisOutcome(status: .notApplicable)
             }
-            if dur < minDurationForBPM && existingMetadata?.rootNote?.octave != nil {
+            if dur < minDurationForBPM,
+               AnalysisAuthority.hasCompletedRoot(existingMetadata) || existingMetadata?.musicalKey != nil {
                 return preservedOutcome(from: existingMetadata, status: .notApplicable)
             }
         }
 
         let skipBPM = AnalysisAuthority.hasCompletedBPM(existingMetadata)
         let skipKey = AnalysisAuthority.hasCompletedKey(existingMetadata)
-        if skipBPM && skipKey, (existingMetadata?.duration ?? 0) >= minDurationForBPM {
+        if skipBPM && skipKey, (existingMetadata?.duration ?? 0) >= minDurationForBPM,
+           AnalysisAuthority.hasCompletedRoot(existingMetadata) || existingMetadata?.musicalKey != nil {
             return preservedOutcome(from: existingMetadata, status: .done, defaultKeyConfidence: 1.0)
         }
 
@@ -240,180 +241,132 @@ public enum MusicalAnalyzer {
         fileDuration: TimeInterval,
         existingMetadata: FileMetadataRecord? = nil
     ) -> MusicalAnalysisOutcome {
-        let sampleDuration = Double(monoSamples.count) / max(1.0, sampleRate)
-        let exactFileDuration = fileDuration > 0 ? fileDuration : sampleDuration
+        guard sampleRate.isFinite, sampleRate > 0 else { return MusicalAnalysisOutcome(status: .failed) }
+        let sampleDuration = Double(monoSamples.count) / sampleRate
+        let exactFileDuration = fileDuration.isFinite && fileDuration > 0 ? fileDuration : sampleDuration
         let effectiveDuration = max(exactFileDuration, sampleDuration)
         let isFullFileBuffer = abs(exactFileDuration - sampleDuration) <= 0.05
+        let skipRoot = AnalysisAuthority.hasCompletedRoot(existingMetadata)
+        let keepRoot = skipRoot || existingMetadata?.rootNoteSource == .filename
 
-        // Short one-shots (< 1.5s): never emit BPM or Key; optionally detect tuned 808/sub root pitch for 0.30..1.5s.
+        // A short one-shot can have a root without having a BPM or a major/minor key.
         if effectiveDuration < minDurationForBPM {
-            if effectiveDuration >= minDurationForRootPitch,
-               existingMetadata?.rootNoteSource != .embedded,
-               existingMetadata?.rootNoteSource != .midi,
-               existingMetadata?.rootNote?.octave == nil {
-                let (root, conf) = analyzeShortOneShotRootPitch(monoSamples: monoSamples, sampleRate: sampleRate)
-                if let root {
-                    return preservedOutcome(from: existingMetadata, status: .notApplicable, rootOverride: (root, conf))
-                }
+            guard effectiveDuration >= minDurationForRootPitch, !skipRoot, existingMetadata?.musicalKey == nil else {
+                return preservedOutcome(from: existingMetadata, status: .notApplicable)
             }
-            return preservedOutcome(from: existingMetadata, status: .notApplicable)
+            let (root, confidence) = analyzeShortOneShotRootPitch(monoSamples: monoSamples, sampleRate: sampleRate)
+            return MusicalAnalysisOutcome(rootNote: root ?? (keepRoot ? existingMetadata?.rootNote : nil),
+                                          rootNoteConfidence: confidence ?? (keepRoot ? existingMetadata?.rootNoteConfidence : nil),
+                                          status: .notApplicable)
         }
 
         let skipBPM = AnalysisAuthority.hasCompletedBPM(existingMetadata)
         let skipKey = AnalysisAuthority.hasCompletedKey(existingMetadata)
-        let skipRoot = AnalysisAuthority.hasCompletedRoot(existingMetadata)
-
-        if skipBPM && skipKey {
+        if skipBPM && skipKey, skipRoot || existingMetadata?.musicalKey != nil {
             return preservedOutcome(from: existingMetadata, status: .done, defaultKeyConfidence: 1.0)
         }
-        guard monoSamples.count >= 2048, sampleRate > 0 else {
-            return preservedOutcome(from: existingMetadata, status: .done, preserveKey: skipKey)
+        guard monoSamples.count >= 2048 else {
+            return preservedOutcome(from: existingMetadata, status: .done, preserveKey: skipKey, preserveRoot: keepRoot)
         }
-
         var globalRMS: Float = 0
         vDSP_rmsqv(monoSamples, 1, &globalRMS, vDSP_Length(monoSamples.count))
-        guard globalRMS > 1e-4 else {
-            return preservedOutcome(from: existingMetadata, status: .done, preserveKey: skipKey)
+        guard globalRMS.isFinite && globalRMS > 1e-4 else {
+            return preservedOutcome(from: existingMetadata, status: .done, preserveKey: skipKey, preserveRoot: keepRoot)
         }
 
-        // --- 1. BPM Estimation ---
-        var outBPM: Double?
-        var outBPMConf: Double?
-        var outConflictNote: String?
+        var outKey = skipKey ? existingMetadata?.musicalKey : nil
+        var outKeyConf = skipKey ? existingMetadata?.keyConfidence : nil
+        var outRoot = keepRoot ? existingMetadata?.rootNote : nil
+        var outRootConf = keepRoot ? existingMetadata?.rootNoteConfidence : nil
 
-        if !skipBPM {
-            let est = estimateBPM(
-                mono: monoSamples,
-                sampleRate: sampleRate,
-                fileDuration: exactFileDuration,
-                isFullFileBuffer: isFullFileBuffer
-            )
-            if let detectedBPM = est.bpm {
-                if existingMetadata?.bpmSource == .filename, let fnBPM = existingMetadata?.bpm {
-                    if abs(detectedBPM * 2.0 - fnBPM) <= 2.5 || abs(detectedBPM * 0.5 - fnBPM) <= 2.5 {
-                        outBPM = fnBPM
-                        outBPMConf = max(existingMetadata?.bpmConfidence ?? 0.72, est.confidence)
-                    } else if abs(detectedBPM - fnBPM) > 3.0 && est.confidence >= 0.55 {
-                        outBPM = detectedBPM
-                        outBPMConf = est.confidence
-                        outConflictNote = "Filename indicates \(AnalysisAuthority.formatBPM(fnBPM)) BPM"
-                    } else {
-                        outBPM = detectedBPM
-                        outBPMConf = est.confidence
-                    }
-                } else {
-                    outBPM = detectedBPM
-                    outBPMConf = est.confidence
-                }
-            }
+        let needsTone = !skipKey || (!skipRoot && outKey == nil)
+        let factor = needsTone ? tonalDecimation(at: sampleRate) : 1
+        let signal = decimateBoxcar(monoSamples, factor: factor)
+        let toneRate = sampleRate / Double(factor)
+        var toneRMS = globalRMS
+        if factor > 1 {
+            toneRMS = 0
+            if !signal.isEmpty { vDSP_rmsqv(signal, 1, &toneRMS, vDSP_Length(signal.count)) }
         }
+        let pitch = needsTone ? estimateStationaryPitch(signal, sampleRate: toneRate, rms: toneRMS) : nil
+        let stationaryNote = (pitch?.clarity ?? 0) >= 0.92
 
-        // --- 2. Musical Key & Single-Note Root Pitch ---
-        var outKey: MusicalKey? = skipKey ? existingMetadata?.musicalKey : nil
-        var outKeyConf: Double? = skipKey ? existingMetadata?.keyConfidence : nil
-        var outRoot: RootNote? = existingMetadata?.rootNote
-        var outRootConf: Double? = existingMetadata?.rootNoteConfidence
-
-        if !skipKey || (!skipRoot && outKey == nil) {
-            let chroma = extractDualChroma(mono: monoSamples, sampleRate: sampleRate, knownGlobalRMS: globalRMS)
-
-            let isPercussiveOrNoise = chroma.spectralFlatness > 0.30
-                || chroma.midTonality < 0.20
-                || chroma.harmonicSustain < 0.34
-                || (chroma.hiNoiseRatio > 0.35 && chroma.coreHarmonicEnergyRatio < 0.35)
-
-            let chromaSingleNote = chroma.rootPlusFifth >= 0.76
-                && chroma.topShare >= 0.45
-                && chroma.thirdRatio < 0.16
-                && chroma.distinctFramePCs <= 2
-                && chroma.activePCs <= 2
-                && chroma.spectralFlatness < 0.25
-
-            let needsYIN = chroma.distinctFramePCs <= 2 && (
-                (!skipRoot && outKey == nil)
-                    || (!skipKey && effectiveDuration >= minDurationForKey && !isPercussiveOrNoise && !chromaSingleNote
-                        && (chroma.activePCs >= 3 || chroma.thirdRatio >= 0.16))
-            )
-            let yin: YINResult = needsYIN
-                ? detectPitchYIN(mono: monoSamples, sampleRate: sampleRate)
-                : YINResult(midi: nil, clarity: 0, validFrames: 0, dominantShare: 0)
-
-            let isStaticYIN = yin.clarity >= 0.90
-                && yin.validFrames >= 2
-                && yin.dominantShare >= 0.65
-                && chroma.distinctFramePCs <= 2
-
-            let isSingleNote = chromaSingleNote
-                || (isStaticYIN && (effectiveDuration < 1.5 || chroma.thirdRatio < 0.22))
-
-            let isHarmonic = !isPercussiveOrNoise
-                && !isSingleNote
+        if stationaryNote, !skipRoot, outKey == nil, let pitch {
+            outRoot = RootNote(midiNote: pitch.midi)
+            outRootConf = pitch.clarity
+        } else if needsTone && !stationaryNote {
+            let chroma = extractDualChroma(signal: signal, sampleRate: toneRate, rms: toneRMS)
+            let isSingleNote = chroma.distinctFramePCs <= 2 && (
+                (chroma.rootPlusFifth >= 0.76 && chroma.topShare >= 0.45 && chroma.thirdRatio < 0.16
+                    && chroma.activePCs <= 2 && chroma.spectralFlatness < 0.25)
+                    || ((pitch?.clarity ?? 0) >= 0.90 && chroma.thirdRatio < 0.22))
+            let isHarmonic = !isSingleNote && chroma.spectralFlatness <= 0.30
+                && chroma.midTonality >= 0.20 && chroma.harmonicSustain >= 0.34
+                // Narrow peaks in the pitched core must outweigh the high-frequency noise floor.
+                // A cymbal/noisy loop can have local peaks without supporting a musical key.
+                && chroma.coreHarmonicEnergyRatio >= 1.5 * chroma.hiNoiseRatio
                 && (chroma.activePCs >= 3 || chroma.distinctFramePCs >= 3 || chroma.thirdRatio >= 0.16)
-
-            if !skipKey && effectiveDuration >= minDurationForKey && isHarmonic {
-                let (bestKey, conf) = matchKeyProfiles(
-                    fullChroma: chroma.full,
-                    bassChroma: chroma.bass,
-                    openingChroma: chroma.opening,
-                    openingBass: chroma.openingBass
-                )
-                if conf >= 0.48 {
-                    outKey = bestKey
-                    outKeyConf = conf
-                }
+            if !skipKey && isHarmonic {
+                let (key, confidence) = matchKeyProfiles(fullChroma: chroma.full, bassChroma: chroma.bass,
+                                                        openingChroma: chroma.opening, openingBass: chroma.openingBass)
+                if confidence >= 0.48 { outKey = key; outKeyConf = confidence }
             }
-
-            if !skipRoot && outKey == nil {
-                if let midi = yin.midi {
-                    let isLowSub = (midi <= 45)
-                    let validRoot = isSingleNote
-                        && yin.validFrames >= 2
-                        && yin.dominantShare >= 0.65
-                        && (yin.clarity >= 0.88 || (isLowSub && yin.clarity >= 0.82))
-                        && (isLowSub || chroma.midTonality >= 0.25)
-                    if validRoot {
-                        outRoot = RootNote(pitchClass: midi % 12, octave: midi / 12 - 1, midiNote: midi)
-                        outRootConf = yin.clarity
-                    }
-                } else if isSingleNote && chroma.topShare >= 0.55 {
-                    outRoot = RootNote(pitchClass: chroma.dominantPC, octave: nil, midiNote: nil)
+            if !skipRoot && outKey == nil && isSingleNote {
+                if let pitch, pitch.clarity >= (pitch.midi <= 45 ? 0.82 : 0.88) {
+                    outRoot = RootNote(midiNote: pitch.midi)
+                    outRootConf = pitch.clarity
+                } else if pitch == nil && chroma.topShare >= 0.55 {
+                    outRoot = RootNote(pitchClass: chroma.dominantPC)
                     outRootConf = min(0.85, chroma.topShare)
                 }
             }
         }
 
-        return MusicalAnalysisOutcome(
-            bpm: outBPM, bpmConfidence: outBPMConf, bpmConflictNote: outConflictNote,
-            musicalKey: outKey, keyConfidence: outKeyConf,
-            rootNote: outRoot, rootNoteConfidence: outRootConf,
-            status: .done
-        )
-    }
-
-    /// Ultra-fast (~0.06–0.4 ms) tuned one-shot root pitch detector for 0.30s–1.5s 808 kicks, sub hits, and synth stabs.
-    public static func analyzeShortOneShotRootPitch(
-        monoSamples: [Float],
-        sampleRate: Double
-    ) -> (rootNote: RootNote?, confidence: Double?) {
-        guard monoSamples.count >= 2048, sampleRate > 0 else { return (nil, nil) }
-        let dur = Double(monoSamples.count) / sampleRate
-        guard dur >= minDurationForRootPitch && dur < minDurationForBPM else { return (nil, nil) }
-
-        let yin = detectPitchYIN(mono: monoSamples, sampleRate: sampleRate)
-        guard let midi = yin.midi, yin.validFrames >= 2, yin.dominantShare >= 0.68 else {
-            return (nil, nil)
-        }
-
-        let isLowSub = (midi <= 45)
-        guard yin.clarity >= (isLowSub ? 0.84 : 0.90) else { return (nil, nil) }
-
-        if !isLowSub && monoSamples.count >= 4096 {
-            let chroma = extractDualChroma(mono: monoSamples, sampleRate: sampleRate)
-            guard chroma.spectralFlatness < 0.24, chroma.midTonality >= 0.28, chroma.thirdRatio < 0.24 else {
-                return (nil, nil)
+        // Periodic carrier/modulation is not by itself evidence of beat timing. For a
+        // near-stationary note (≤5% normalized mismatch), look for separate attacks;
+        // do not apply this single-event model to stitched excerpts or tagged tempi.
+        let singleEvent = !AnalysisAuthority.hasAuthoritativeBPM(existingMetadata)
+            && isFullFileBuffer && outKey == nil && (pitch?.clarity ?? 0) >= 0.95
+            && !hasRepeatedNoteAttacks(monoSamples, sampleRate: sampleRate)
+        var bpm: Double?, bpmConfidence: Double?, conflict: String?
+        if !skipBPM && !singleEvent {
+            // Reuse the same decimation when it is identical to the rhythm front end.
+            let rhythmFactor = sampleRate >= 80_000 ? 4 : (sampleRate >= 40_000 ? 2 : 1)
+            let rhythm = factor == rhythmFactor ? signal : decimateBoxcar(monoSamples, factor: rhythmFactor)
+            let estimate = estimateBPM(signal: rhythm, sampleRate: sampleRate / Double(rhythmFactor),
+                                       fileDuration: exactFileDuration, isFullFileBuffer: isFullFileBuffer)
+            bpm = estimate.bpm
+            if let detected = bpm {
+                bpmConfidence = estimate.confidence
+                if existingMetadata?.bpmSource == .filename, let hint = existingMetadata?.bpm {
+                    if abs(detected * 2 - hint) <= 2.5 || abs(detected * 0.5 - hint) <= 2.5 {
+                        bpm = hint
+                        bpmConfidence = max(existingMetadata?.bpmConfidence ?? 0.72, estimate.confidence)
+                    } else if abs(detected - hint) > 3 && estimate.confidence >= 0.55 {
+                        conflict = "Filename indicates \(AnalysisAuthority.formatBPM(hint)) BPM"
+                    }
+                }
             }
         }
-        return (RootNote(pitchClass: midi % 12, octave: midi / 12 - 1, midiNote: midi), yin.clarity)
+        return MusicalAnalysisOutcome(bpm: bpm, bpmConfidence: bpmConfidence, bpmConflictNote: conflict,
+                                      rejectsAnalyzedBPM: singleEvent, musicalKey: outKey, keyConfidence: outKeyConf,
+                                      rootNote: outRoot, rootNoteConfidence: outRootConf, status: .done)
+    }
+
+    public static func analyzeShortOneShotRootPitch(
+        monoSamples: [Float], sampleRate: Double
+    ) -> (rootNote: RootNote?, confidence: Double?) {
+        guard sampleRate.isFinite, sampleRate > 0 else { return (nil, nil) }
+        let duration = Double(monoSamples.count) / sampleRate
+        guard duration >= minDurationForRootPitch && duration < minDurationForBPM else { return (nil, nil) }
+        let factor = tonalDecimation(at: sampleRate)
+        let signal = decimateBoxcar(monoSamples, factor: factor)
+        guard !signal.isEmpty else { return (nil, nil) }
+        var rms: Float = 0
+        vDSP_rmsqv(signal, 1, &rms, vDSP_Length(signal.count))
+        guard let pitch = estimateStationaryPitch(signal, sampleRate: sampleRate / Double(factor), rms: rms),
+              pitch.clarity >= 0.87 else { return (nil, nil) }
+        return (RootNote(midiNote: pitch.midi), pitch.clarity)
     }
 
     // MARK: - Shared Vectorized DSP Helpers
@@ -487,6 +440,35 @@ public enum MusicalAnalyzer {
         }
     }
 
+    /// At 44.1/48 kHz this doubles the observation time of the same 4096-point tonal FFT.
+    private static func tonalDecimation(at sampleRate: Double) -> Int {
+        var factor = 1
+        while sampleRate / Double(factor) > 24_000, factor <= Int.max / 2 { factor *= 2 }
+        return factor
+    }
+
+    private static func hasRepeatedNoteAttacks(_ mono: [Float], sampleRate: Double) -> Bool {
+        let width = max(1, Int(sampleRate * 0.020))
+        return mono.withUnsafeBufferPointer { pcm in
+            guard let base = pcm.baseAddress, pcm.count >= width else { return false }
+            var envelope = [Float](repeating: 0, count: pcm.count / width)
+            for i in envelope.indices {
+                vDSP_rmsqv(base.advanced(by: width * i), 1, &envelope[i], vDSP_Length(width))
+            }
+            let quiet = (envelope.max() ?? 0) * 0.08
+            var wasQuiet = true, starts = 0
+            for rms in envelope {
+                if rms < quiet { wasQuiet = true }
+                else if wasQuiet {
+                    starts += 1
+                    if starts == 3 { return true } // at least two inter-attack intervals
+                    wasQuiet = false
+                }
+            }
+            return false
+        }
+    }
+
     private static func cosineSimilarity(_ a: [Double], _ b: [Double], range: Range<Int>) -> Double {
         var dot = 0.0, e1 = 0.0, e2 = 0.0
         for i in range {
@@ -533,7 +515,9 @@ public enum MusicalAnalyzer {
 
     private static func tempoPriorMultiplier(_ bpm: Double) -> Double {
         let oct = log2(bpm / 122.0)
-        return 0.78 + 0.22 * exp(-0.5 * (oct / 0.54) * (oct / 0.54))
+        // A modest log-tempo prior disfavors counting bar accents as quarter notes.
+        // It ranks octave alternatives but cannot substitute for periodicity evidence.
+        return pow(0.78 + 0.22 * exp(-0.5 * (oct / 0.54) * (oct / 0.54)), 2.5)
     }
 
     private static func adaptiveLocalMeanSubtract(_ raw: [Double], halfWindow: Int, scale: Double) -> [Double] {
@@ -641,18 +625,49 @@ public enum MusicalAnalyzer {
         return (num / den, s1, s2, s3, s4, sHalf)
     }
 
+    /// Fourier comb on the same onset observations as the lag-domain score. Zero padding
+    /// interpolates the spectrum; it does not assume the file boundary is a beat or a seam.
+    private struct TempoSpectrum {
+        let magnitude: [Float]
+        let binsPerBPM: Double
+
+        init?(flux: [Double], lowMid: [Double], framesPerSecond: Double) {
+            guard var fft = RealMagnitudeFFT(log2n: 12) else { return nil }
+            let step = max(1, (flux.count + fft.half - 1) / fft.half)
+            var input = [Float](repeating: 0, count: fft.size)
+            for i in flux.indices { input[i / step] += Float(flux[i] + lowMid[i]) }
+            binsPerBPM = Double(fft.size) / (60 * framesPerSecond * Double(step))
+            magnitude = fft.withRunner { runner in
+                input.withUnsafeBufferPointer { signal in
+                    let power = runner.computePowerSpectrum(of: signal.baseAddress!, windowed: false)
+                    power[0] = 0 // DC and Nyquist share this slot in the packed real FFT.
+                    var count = Int32(runner.half)
+                    vvsqrtf(power, power, &count)
+                    return Array(UnsafeBufferPointer(start: power, count: Int(count)))
+                }
+            }
+        }
+
+        func comb(at bpm: Double) -> Double {
+            func amplitude(_ multiplier: Double) -> Double {
+                let bin = bpm * multiplier * binsPerBPM
+                let i = Int(bin)
+                guard i >= 1, i + 1 < magnitude.count else { return 0 }
+                let a = Double(magnitude[i]), b = Double(magnitude[i + 1])
+                return a + (bin - Double(i)) * (b - a)
+            }
+            return amplitude(1) + 0.50 * amplitude(2) + 0.15 * amplitude(3)
+                + 0.26 * amplitude(4) + 0.16 * amplitude(0.5)
+        }
+    }
+
     private static func estimateBPM(
-        mono: [Float],
-        sampleRate: Double,
+        signal ds: [Float],
+        sampleRate dsSR: Double,
         fileDuration: TimeInterval,
         isFullFileBuffer: Bool
     ) -> (bpm: Double?, confidence: Double) {
-        let decim = sampleRate >= 80_000 ? 4 : (sampleRate >= 40_000 ? 2 : 1)
-        let dsSR = sampleRate / Double(decim)
-        let dsCount = mono.count / decim
-        guard dsCount >= 2048 else { return (nil, 0) }
-
-        let ds = decimateBoxcar(mono, factor: decim)
+        let dsCount = ds.count
         let fluxFFT = 1024
         let fluxHop = 256
         let fluxFrames = max(0, (dsCount - fluxFFT) / fluxHop + 1)
@@ -987,6 +1002,15 @@ public enum MusicalAnalyzer {
         let maxLag = min(fluxFrames - 8, Int(ceil((isFullFileBuffer ? 4.5 : 3.0) * fps)))
         guard maxLag > minLag else { return (nil, 0) }
 
+        let spectrum = fluxValid ? TempoSpectrum(flux: cleanFlux, lowMid: cleanLowMid, framesPerSecond: fps) : nil
+        let modulationPeak = spectrum.map { s in
+            stride(from: 58.0, through: 196.0, by: 1.0).reduce(0.0) { max($0, s.comb(at: $1)) }
+        } ?? 0
+        func spectralSupport(_ bpm: Double) -> Double {
+            guard let spectrum, modulationPeak > 0 else { return 0 }
+            return min(1, spectrum.comb(at: bpm) / modulationPeak)
+        }
+
         let acfFlux = fluxValid ? computeRegularizedACF(cleanFlux[...], minLag: minLag, maxLag: maxLag) : []
         let acfLowMid = fluxValid ? computeRegularizedACF(cleanLowMid[...], minLag: minLag, maxLag: maxLag) : []
         let acfHarm = harmValid ? computeRegularizedACF(cleanHarm[...], minLag: minLag, maxLag: maxLag) : []
@@ -1096,7 +1120,7 @@ public enum MusicalAnalyzer {
         )
         let globalSharpness = max(maxCoarseComb / max(0.045, medCoarse), cueSharpness)
 
-        let minAcousticFloor = fluxValid ? 0.20 : 0.24
+        let minAcousticFloor = fluxValid ? (modulationPeak > 0 ? 0.17 : 0.20) : 0.24
         guard maxCoarseComb >= minAcousticFloor && globalSharpness >= (fluxValid ? 1.55 : 1.75) else {
             return (nil, 0)
         }
@@ -1188,7 +1212,10 @@ public enum MusicalAnalyzer {
                 else if abs(bpm * 2.0 - (bpm * 2.0).rounded()) <= 0.04 { intTieBonus = 0.006 }
             }
             let gridMult = 1.0 + 0.38 * gridPlausibility * min(1.0, grid.weightedSupport + intTieBonus)
-            return ScoredCandidate(bpm: bpm, eval: ev, grid: grid, jointScore: max(minJointScore, ev.comb * tPrior * gridMult))
+            // Rank the same lag candidates by agreement with the modulation comb. A spectral
+            // peak cannot create a candidate without internal time-domain recurrence.
+            let joint = ev.comb * tPrior * gridMult * (1.0 + 0.80 * spectralSupport(bpm))
+            return ScoredCandidate(bpm: bpm, eval: ev, grid: grid, jointScore: max(minJointScore, joint))
         }
 
         var scored = candidates.map { scoreCandidate($0.bpm, eval: $0.eval, includeIntTieBonus: true) }
@@ -1366,113 +1393,107 @@ public enum MusicalAnalyzer {
         conf = min(0.98, max(0.0, conf))
         if stabilityFactor < 0.65 { conf = min(conf, 0.44) }
 
-        guard conf >= 0.35 else { return (nil, 0) }
+        let corroborated = isFullFileBuffer && gridPlausibility > 0.30 && spectralSupport(finalBPM) >= 0.90
+        guard conf >= (corroborated ? 0.26 : 0.35) else { return (nil, 0) }
         return ((finalBPM * 10.0).rounded() / 10.0, conf)
     }
 
-    // MARK: - 2. Exact SIMD YIN Fundamental Pitch Detection
+    // MARK: - Pooled normalized waveform recurrence
 
-    private struct YINResult {
-        let midi: Int?
-        let clarity: Double
-        let validFrames: Int
-        let dominantShare: Double
-    }
-
-    private static func detectPitchYIN(mono: [Float], sampleRate: Double) -> YINResult {
-        let empty = YINResult(midi: nil, clarity: 0, validFrames: 0, dominantShare: 0)
-        let halfW = 512
-        guard sampleRate.isFinite, sampleRate > 0 else { return empty }
-        var decim = 1
-        while sampleRate / Double(decim) > 27 * Double(halfW - 2), decim <= mono.count / 2 { decim *= 2 }
-        let sr = sampleRate / Double(decim)
-        let dsN = mono.count / decim
-        let winSize = halfW * 2
-        guard dsN >= winSize else { return empty }
-
-        let ds = decimateBoxcar(mono, factor: decim)
-        let skipStart = dsN > winSize + Int(sr * 0.14) ? Int(sr * 0.075)
-            : (dsN > winSize + Int(sr * 0.05) ? Int(sr * 0.03) : 0)
-        let maxFrames = min(10, max(2, (dsN - skipStart - winSize) / (halfW / 3) + 1))
-        let stride = maxFrames > 1 ? max(1, (dsN - skipStart - winSize) / (maxFrames - 1)) : 0
-        let minTau = max(2, Int(sr / 1200.0))
-        let maxTau = min(halfW - 2, Int(sr / 27.0))
-        guard maxTau > minTau else { return empty }
-
-        var globalRMS: Float = 0
-        vDSP_rmsqv(ds, 1, &globalRMS, vDSP_Length(dsN))
-        guard globalRMS > 1e-4 else { return empty }
-
-        var midiVotes = [Double](repeating: 0, count: 109)
-        var pcVotes = [Double](repeating: 0, count: 12)
-        var claritySum = 0.0, validCount = 0, totalWeight = 0.0
-        var prefixSq = [Double](repeating: 0, count: winSize + 1)
-        var dots = [Float](repeating: 0, count: maxTau)
-        var cmndf = [Double](repeating: 1.0, count: maxTau + 2)
-
-        ds.withUnsafeBufferPointer { buf in
-            dots.withUnsafeMutableBufferPointer { dotsBuf in
-                guard let base = buf.baseAddress, let dotsPtr = dotsBuf.baseAddress else { return }
-                for f in 0..<maxFrames {
-                    let ptr = base.advanced(by: min(dsN - winSize, skipStart + f * stride))
-                    var rms: Float = 0
-                    vDSP_rmsqv(ptr, 1, &rms, vDSP_Length(winSize))
-                    guard rms > globalRMS * 0.12 else { continue }
-
-                    prefixSq[0] = 0
-                    for i in 0..<winSize {
-                        let v = Double(ptr[i])
-                        prefixSq[i + 1] = prefixSq[i] + v * v
-                    }
-                    let e0 = prefixSq[halfW]
-                    guard e0 > 1e-9 else { continue }
-
-                    vDSP_conv(ptr.advanced(by: 1), 1, ptr, 1, dotsPtr, 1, vDSP_Length(maxTau), vDSP_Length(halfW))
-                    var runningSum = 0.0
-                    cmndf[0] = 1.0
-                    for tau in 1...maxTau {
-                        let d = max(0.0, e0 + (prefixSq[tau + halfW] - prefixSq[tau]) - 2.0 * Double(dotsPtr[tau - 1]))
-                        runningSum += d
-                        cmndf[tau] = runningSum > 1e-12 ? (d * Double(tau) / runningSum) : 1.0
-                    }
-
-                    var chosenTau = -1
-                    var tau = minTau
-                    while tau < maxTau {
-                        if cmndf[tau] < 0.15 {
-                            while tau + 1 < maxTau && cmndf[tau + 1] < cmndf[tau] { tau += 1 }
-                            chosenTau = tau; break
+    /// Fit one period across energetic frames, instead of rounding and voting frame pitches.
+    /// At lag k, 2·<x,y>/(||x||²+||y||²) is 1 minus the normalized squared prediction
+    /// error between overlapping segments (NSDF). Silence is not evidence for any period.
+    private static func estimateStationaryPitch(
+        _ signal: [Float], sampleRate: Double, rms: Float
+    ) -> (midi: Int, clarity: Double)? {
+        let n = 1024, fftSize = 2048
+        guard (8_000...24_000).contains(sampleRate), rms.isFinite, rms > 1e-4, signal.count > n,
+              let setup = CachedDSPResources.shared.fft4096 else { return nil }
+        let maxLag = Int(ceil(sampleRate / 26.3))
+        let minLag = max(2, Int(sampleRate / min(4_400, sampleRate * 0.26)))
+        let skip = min(Int(sampleRate * 0.035), (signal.count - n) / 4)
+        let room = signal.count - n - skip
+        let frames = min(10, max(2, room / (n / 4) + 1))
+        var curve = [Double](repeating: 0, count: maxLag + 2)
+        var energy = [Double](repeating: 0, count: n + 1)
+        var spectrum = [Float](repeating: 0, count: n)
+        var padded = [Float](repeating: 0, count: fftSize)
+        var re = [Float](repeating: 0, count: n), im = re, power = re
+        var count = 0, totalWeight = 0.0
+        signal.withUnsafeBufferPointer { pcm in
+            re.withUnsafeMutableBufferPointer { re in
+                im.withUnsafeMutableBufferPointer { im in
+                    var fft = DSPSplitComplex(realp: re.baseAddress!, imagp: im.baseAddress!)
+                    for frame in 0..<frames {
+                        let src = pcm.baseAddress!.advanced(by: skip + room * frame / (frames - 1))
+                        var frameRMS: Float = 0, mean: Float = 0
+                        vDSP_rmsqv(src, 1, &frameRMS, vDSP_Length(n))
+                        guard frameRMS > rms * 0.12 else { continue }
+                        vDSP_meanv(src, 1, &mean, vDSP_Length(n))
+                        mean = -mean
+                        vDSP_vsadd(src, 1, &mean, &padded, 1, vDSP_Length(n))
+                        for i in 0..<n {
+                            let value = Double(padded[i])
+                            energy[i + 1] = energy[i] + value * value
                         }
-                        tau += 1
-                    }
-                    if chosenTau < 0 {
-                        var bestV = 1.0
-                        for t in minTau..<maxTau where cmndf[t] < bestV { bestV = cmndf[t]; chosenTau = t }
-                        if bestV > 0.22 { continue }
-                    }
+                        let e = energy[n]
+                        guard e > 1e-9 else { continue }
+                        let weight = sqrt(e)
+                        totalWeight += weight
+                        count += 1
 
-                    let y0 = cmndf[max(1, chosenTau - 1)], y1 = cmndf[chosenTau], y2 = cmndf[min(maxTau, chosenTau + 1)]
-                    let freq = sr / (Double(chosenTau) + parabolicPeakDelta(y0, y1, y2))
-                    guard freq >= 27.0 && freq <= 1400.0 else { continue }
-                    let clarity = max(0.0, min(1.0, 1.0 - y1))
-                    let midi = Int((69.0 + 12.0 * log2(freq / 440.0)).rounded())
-                    guard (20...108).contains(midi) else { continue }
-
-                    let w = Double(rms) * clarity
-                    midiVotes[midi] += w
-                    pcVotes[midi % 12] += w
-                    totalWeight += w
-                    claritySum += clarity
-                    validCount += 1
+                        padded.withUnsafeBufferPointer {
+                            vDSP_ctoz(UnsafeRawPointer($0.baseAddress!).assumingMemoryBound(to: DSPComplex.self), 2, &fft, 1, vDSP_Length(n))
+                        }
+                        vDSP_fft_zrip(setup, &fft, 1, 11, FFTDirection(FFT_FORWARD))
+                        vDSP_zvmags(&fft, 1, &power, 1, vDSP_Length(n))
+                        // DC and Nyquist share slot zero in a packed real FFT. Zero padding
+                        // to ≥2n keeps the inverse power spectrum a linear correlation.
+                        power[0] = re[0] * re[0]
+                        let nyquist = im[0] * im[0]
+                        var invWeight = Float(1 / weight)
+                        vDSP_vsma(power, 1, &invWeight, spectrum, 1, &spectrum, 1, vDSP_Length(n))
+                        power.withUnsafeBufferPointer { re.baseAddress!.update(from: $0.baseAddress!, count: n) }
+                        vDSP_vclr(im.baseAddress!, 1, vDSP_Length(n))
+                        im[0] = nyquist
+                        vDSP_fft_zrip(setup, &fft, 1, 11, FFTDirection(FFT_INVERSE))
+                        let scale = weight / Double(2 * fftSize) // includes 2 in the NSDF numerator and vDSP FFT scaling
+                        for lag in (minLag - 1)...(maxLag + 1) {
+                            let dot = Double(lag.isMultiple(of: 2) ? re[lag / 2] : im[lag / 2])
+                            let overlapEnergy = energy[n - lag] + (e - energy[lag])
+                            curve[lag] += dot * scale / max(1e-9, overlapEnergy)
+                        }
+                    }
                 }
             }
         }
-
-        guard validCount > 0, totalWeight > 0 else { return empty }
-        var bestMidi = -1, bestVote = 0.0
-        for m in 20...108 where midiVotes[m] > bestVote { bestVote = midiVotes[m]; bestMidi = m }
-        guard bestMidi >= 0 else { return empty }
-        return YINResult(midi: bestMidi, clarity: claritySum / Double(validCount), validFrames: validCount, dominantShare: pcVotes[bestMidi % 12] / totalWeight)
+        guard count >= 2, totalWeight > 0 else { return nil }
+        func peak(_ lag: Int) -> (lag: Double, clarity: Double) {
+            let a = curve[lag - 1], b = curve[lag], c = curve[lag + 1]
+            let delta = parabolicPeakDelta(a, b, c)
+            // Interpolate peak strength as well as position, especially for short lags.
+            return (Double(lag) + delta, (b + 0.25 * (c - a) * delta) / totalWeight)
+        }
+        let lags = minLag...maxLag
+        func isPeak(_ i: Int) -> Bool { curve[i] > curve[i - 1] && curve[i] >= curve[i + 1] }
+        var best = 0.0
+        for lag in lags where isPeak(lag) { best = max(best, peak(lag).clarity) }
+        // A multiple of the period can fit almost as well. Prefer the first comparable maximum.
+        let floor = max(0.82, 0.91 * best)
+        guard let lag = lags.first(where: { isPeak($0) && peak($0).clarity >= floor }) else { return nil }
+        let fit = peak(lag)
+        let frequency = sampleRate / fit.lag
+        let midi = Int((69 + 12 * log2(frequency / 440)).rounded())
+        guard (21...108).contains(midi) else { return nil }
+        func powerNear(_ frequency: Double) -> Float {
+            let bin = Int((frequency * Double(fftSize) / sampleRate).rounded())
+            guard bin > 0, bin < n - 1 else { return 0 }
+            return max(spectrum[bin - 1], spectrum[bin], spectrum[bin + 1])
+        }
+        // A chord can be approximately periodic at a virtual subharmonic. Require
+        // support for the fundamental or its second partial (missing fundamentals).
+        guard max(powerNear(frequency), powerNear(2 * frequency)) >= (spectrum.max() ?? 0) * 0.02 else { return nil }
+        return (midi, min(1, fit.clarity))
     }
 
     // MARK: - 3. Dual-Register HPCP Chroma & 24-Key Profile Matching
@@ -1495,13 +1516,8 @@ public enum MusicalAnalyzer {
         let hiNoiseRatio: Double
     }
 
-    private static func extractDualChroma(mono: [Float], sampleRate: Double, knownGlobalRMS: Float? = nil) -> ChromaStats {
+    private static func extractDualChroma(signal: [Float], sampleRate: Double, rms: Float) -> ChromaStats {
         let z12 = [Double](repeating: 0, count: 12)
-        // Rate-normalize hi-res (>=80 kHz) audio so 4096-pt FFT preserves ~11 Hz bass semitone resolution
-        // while keeping Nyquist >= 22 kHz (above the 12 kHz hi-noise gate). Zero change at 44.1/48 kHz.
-        let decim = sampleRate >= 160_000 ? 4 : (sampleRate >= 80_000 ? 2 : 1)
-        let signal = decim > 1 ? decimateBoxcar(mono, factor: decim) : mono
-        let effSR = sampleRate / Double(decim)
         let count = signal.count
         let fftSize = 4096
         guard count >= fftSize, var fft = RealMagnitudeFFT(log2n: 12) else {
@@ -1512,12 +1528,11 @@ public enum MusicalAnalyzer {
         }
 
         let half = fft.half
-        var maxRMS: Float = (decim == 1 ? knownGlobalRMS : nil) ?? 0
-        if maxRMS == 0 { vDSP_rmsqv(signal, 1, &maxRMS, vDSP_Length(count)) }
+        let activeFloor = max(1e-4, rms * 0.08)
 
         let numFrames = min(48, max(1, (count - fftSize) / (fftSize / 2) + 1))
         let stride = numFrames > 1 ? (count - fftSize) / (numFrames - 1) : 0
-        let binHz = effSR / Double(fftSize)
+        let binHz = sampleRate / Double(fftSize)
         let minBin = max(2, Int(ceil(45.0 / binHz)))
         let coreLoBin = max(minBin, Int(ceil(130.0 / binHz)))
         let coreHiBin = min(half - 2, Int(floor(1600.0 / binHz)))
@@ -1546,12 +1561,14 @@ public enum MusicalAnalyzer {
                     let flatPowerPtr = dBase
                     let flatLogPtr = dBase.advanced(by: flatCount)
                     let magPrefixPtr = dBase.advanced(by: 2 * flatCount)
+                    var peakFrequency = [Double](repeating: 0, count: maxBin + 1)
+                    var peakAmplitude = peakFrequency
 
                     for f in 0..<numFrames {
                         let p = srcBase.advanced(by: min(count - fftSize, f * stride))
                         var rms: Float = 0
                         vDSP_rmsqv(p, 1, &rms, vDSP_Length(fftSize))
-                        guard rms > max(1e-4, maxRMS * 0.08) else { hasPrevFrame = false; continue }
+                        guard rms > activeFloor else { hasPrevFrame = false; continue }
 
                         let magPtr = fftRunner.computePowerSpectrum(of: p)
 
@@ -1579,6 +1596,7 @@ public enum MusicalAnalyzer {
 
                         for pc in 0..<12 { frameChroma[pc] = 0; frameBass[pc] = 0 }
                         for b in minBin...maxBin {
+                            peakFrequency[b] = 0 // only earlier bins of this frame can explain a partial
                             let m = Double(magPtr[b]), mP = Double(magPtr[b - 1]), mN = Double(magPtr[b + 1])
                             guard m > mP && m >= mN && m > 1e-10 else { continue }
                             let bgLo = max(1, b - 6), bgHi = min(half - 1, b + 6)
@@ -1592,9 +1610,29 @@ public enum MusicalAnalyzer {
                             let freq = (Double(b) + delta) * binHz
                             guard freq >= 42.0 else { continue }
                             let pc = ((Int((69.0 + 12.0 * log2(freq / 440.0)).rounded()) % 12) + 12) % 12
-                            let amp = sqrt(m)
-                            frameChroma[pc] += amp
-                            if freq >= 75.0 && freq <= 260.0 { frameBass[pc] += amp }
+                            // A lower, coincident sinusoid can explain an overtone. Subtract only
+                            // its predicted amplitude (1/h spectral envelope), leaving excess
+                            // energy as note evidence instead of voting every partial as a note.
+                            let amplitude = sqrt(m)
+                            peakFrequency[b] = freq
+                            peakAmplitude[b] = amplitude
+                            let tolerance = max(binHz * 0.55, freq * 0.004)
+                            var explained = 0.0
+                            for harmonic in 2...8 {
+                                let h = Double(harmonic)
+                                let parent = Int((freq / (h * binHz)).rounded())
+                                if parent < minBin { break }
+                                let lower = max(minBin, parent - 1), upper = min(b - 1, parent + 1)
+                                guard lower <= upper else { continue }
+                                for k in lower...upper where peakFrequency[k] > 0 {
+                                    if abs(peakFrequency[k] * h - freq) < tolerance {
+                                        explained = max(explained, peakAmplitude[k] * 1.3 / h)
+                                    }
+                                }
+                            }
+                            let residual = max(0, amplitude - explained)
+                            frameChroma[pc] += residual
+                            if freq <= 260.0 { frameBass[pc] += residual }
                         }
 
                         activeCount += 1

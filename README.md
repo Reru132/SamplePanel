@@ -36,3 +36,5 @@ Use full Xcode 27.2 or later with Swift 6.4 or later. From the repository root:
 Reru developed SamplePanel for their own music production setup, made the design decisions, and checked the app on real hardware. AI coding agents implemented it.
 
 [MIT License](LICENSE) · [Asset and implementation provenance](docs/copyright-provenance.md)
+
+[Music analysis v6: comparison with PR #1](docs/analysis-integration.md) (Japanese)
