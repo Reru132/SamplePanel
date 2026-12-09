@@ -10,6 +10,7 @@ struct ProgressiveIndexingTests {
         private let lock = NSLock()
         private var sizes: [Int] = []
         private var firstCommit: CFAbsoluteTime?
+        private var commitDurations: [CFTimeInterval] = []
         func append(_ count: Int) {
             lock.lock(); sizes.append(count); lock.unlock()
         }
@@ -18,9 +19,19 @@ struct ProgressiveIndexingTests {
             if firstCommit == nil { firstCommit = CFAbsoluteTimeGetCurrent() }
             lock.unlock()
         }
+        func recordCommit(duration: CFTimeInterval) {
+            lock.lock()
+            if firstCommit == nil { firstCommit = CFAbsoluteTimeGetCurrent() }
+            commitDurations.append(duration)
+            lock.unlock()
+        }
         func snapshot() -> (sizes: [Int], firstCommit: CFAbsoluteTime?) {
             lock.lock(); defer { lock.unlock() }
             return (sizes, firstCommit)
+        }
+        func commitSnapshot() -> (count: Int, maxDuration: CFTimeInterval?) {
+            lock.lock(); defer { lock.unlock() }
+            return (commitDurations.count, commitDurations.max())
         }
     }
 
@@ -286,7 +297,7 @@ struct ProgressiveIndexingTests {
             return CFAbsoluteTimeGetCurrent() - start
         }
 
-        func progressive() async throws -> (first: Double, total: Double) {
+        func progressive() async throws -> (first: Double, total: Double, commits: Int, maxCommit: Double) {
             let dbURL = root.appendingPathComponent("bench-prog-\(UUID().uuidString).sqlite")
             defer { for suffix in ["", "-wal", "-shm"] { try? fm.removeItem(atPath: dbURL.path + suffix) } }
             let index = try SQLiteSearchIndex(databaseURL: dbURL)
@@ -296,36 +307,46 @@ struct ProgressiveIndexingTests {
             _ = try await DirectoryScanner.scanCompleteTreeBatches(
                 rootPath: library.path, library: library, excluding: [], progress: nil, batchSize: batchSize, steadyBatchSize: 2048
             ) { batch in
+                let commitStart = CFAbsoluteTimeGetCurrent()
                 _ = try await index.ingestProgressiveScanBatch(token: token, libraryID: library.id, entries: batch)
-                recorder.recordFirstCommit()
+                recorder.recordCommit(duration: CFAbsoluteTimeGetCurrent() - commitStart)
             }
             _ = try await index.finishProgressiveScan(token: token, retainingCachesUnder: [])
             let total = CFAbsoluteTimeGetCurrent() - start
+            let commits = recorder.commitSnapshot()
             guard let first = recorder.snapshot().firstCommit else { throw SearchIndexError.invalidProgressiveScan }
-            return (first - start, total)
+            return (first - start, total, commits.count, commits.maxDuration ?? 0)
         }
 
         var baselineTotals: [Double] = []
         var progressiveFirsts: [Double] = []
         var progressiveTotals: [Double] = []
+        var progressiveMaxCommits: [Double] = []
+        var progressiveCommitCounts: [Int] = []
         for round in 0..<6 {
             if round.isMultiple(of: 2) {
                 baselineTotals.append(try await baseline())
                 let progressiveResult = try await progressive()
                 progressiveFirsts.append(progressiveResult.first)
                 progressiveTotals.append(progressiveResult.total)
+                progressiveMaxCommits.append(progressiveResult.maxCommit)
+                progressiveCommitCounts.append(progressiveResult.commits)
             } else {
                 let progressiveResult = try await progressive()
                 progressiveFirsts.append(progressiveResult.first)
                 progressiveTotals.append(progressiveResult.total)
+                progressiveMaxCommits.append(progressiveResult.maxCommit)
+                progressiveCommitCounts.append(progressiveResult.commits)
                 baselineTotals.append(try await baseline())
             }
         }
-        baselineTotals.sort(); progressiveFirsts.sort(); progressiveTotals.sort()
+        baselineTotals.sort(); progressiveFirsts.sort(); progressiveTotals.sort(); progressiveMaxCommits.sort()
         let baseMedian = baselineTotals[baselineTotals.count / 2]
         let firstMedian = progressiveFirsts[progressiveFirsts.count / 2]
         let totalMedian = progressiveTotals[progressiveTotals.count / 2]
-        print(String(format: "[BENCH] \(fileCount)-file file-backed progressive first-visible=%.1f ms, total=%.1f ms; monolithic first-visible=total=%.1f ms", firstMedian * 1000, totalMedian * 1000, baseMedian * 1000))
+        let maxCommitMedian = progressiveMaxCommits[progressiveMaxCommits.count / 2]
+        let commitCounts = progressiveCommitCounts.map(String.init).joined(separator: ",")
+        print(String(format: "[BENCH] \(fileCount)-file file-backed progressive first-visible=%.1f ms, total=%.1f ms, max-commit=%.1f ms, commits=[%@]; monolithic first-visible=total=%.1f ms", firstMedian * 1000, totalMedian * 1000, maxCommitMedian * 1000, commitCounts, baseMedian * 1000))
         #expect(firstMedian < baseMedian * 0.5)
         #expect(totalMedian < baseMedian * 1.5)
     }
