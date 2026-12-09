@@ -253,7 +253,9 @@ struct ProgressiveIndexingTests {
     func progressiveIndexingBenchmark() async throws {
         let root = try makeTempDir("glint-progressive-bench")
         defer { try? fm.removeItem(at: root) }
-        let libraryRoot = try makeLinkedSamples(root: root, count: 4096)
+        let fileCount = Int(ProcessInfo.processInfo.environment["GLINT_PROGRESSIVE_BENCH_COUNT"] ?? "") ?? 4096
+        precondition(fileCount > 0)
+        let libraryRoot = try makeLinkedSamples(root: root, count: fileCount)
         let library = LibraryFolder(path: libraryRoot.path)
         let batchSize = 256
 
@@ -306,7 +308,7 @@ struct ProgressiveIndexingTests {
         let baseMedian = baselineTotals[baselineTotals.count / 2]
         let firstMedian = progressiveFirsts[progressiveFirsts.count / 2]
         let totalMedian = progressiveTotals[progressiveTotals.count / 2]
-        print(String(format: "[BENCH] 4096-file file-backed progressive first-visible=%.1f ms, total=%.1f ms; monolithic first-visible=total=%.1f ms", firstMedian * 1000, totalMedian * 1000, baseMedian * 1000))
+        print(String(format: "[BENCH] \(fileCount)-file file-backed progressive first-visible=%.1f ms, total=%.1f ms; monolithic first-visible=total=%.1f ms", firstMedian * 1000, totalMedian * 1000, baseMedian * 1000))
         #expect(firstMedian < baseMedian * 0.5)
         #expect(totalMedian < baseMedian * 1.5)
     }
