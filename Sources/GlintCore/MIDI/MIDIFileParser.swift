@@ -332,50 +332,27 @@ public enum MIDIFileParser {
     }
 
     private static func annotatePrograms(_ programs: [RawProgram], bankSelects: [RawBankSelect]) -> [RawProgram] {
-        guard !bankSelects.isEmpty else {
-            return programs.sorted { $0.tick != $1.tick ? $0.tick < $1.tick : $0.order < $1.order }
-        }
-        enum Event {
-            case program(index: Int, tick: UInt64, order: Int)
-            case bank(RawBankSelect)
+        var annotated = programs.sorted { $0.tick != $1.tick ? $0.tick < $1.tick : $0.order < $1.order }
+        guard !bankSelects.isEmpty else { return annotated }
 
-            var tick: UInt64 {
-                switch self {
-                case .program(_, let tick, _): return tick
-                case .bank(let bank): return bank.tick
-                }
-            }
-            var order: Int {
-                switch self {
-                case .program(_, _, let order): return order
-                case .bank(let bank): return bank.order
-                }
-            }
-        }
-
-        var annotated = programs
-        var events: [Event] = []
-        events.reserveCapacity(programs.count + bankSelects.count)
-        for (index, program) in programs.enumerated() {
-            events.append(.program(index: index, tick: program.tick, order: program.order))
-        }
-        for bank in bankSelects { events.append(.bank(bank)) }
-        events.sort { $0.tick != $1.tick ? $0.tick < $1.tick : $0.order < $1.order }
-
+        let banks = bankSelects.sorted { $0.tick != $1.tick ? $0.tick < $1.tick : $0.order < $1.order }
         var msb = [UInt8](repeating: 0, count: 16)
         var lsb = [UInt8](repeating: 0, count: 16)
-        for event in events {
-            switch event {
-            case .bank(let bank):
+        var bankIndex = 0
+        for index in annotated.indices {
+            let program = annotated[index]
+            while bankIndex < banks.count {
+                let bank = banks[bankIndex]
+                guard bank.tick < program.tick || (bank.tick == program.tick && bank.order < program.order) else { break }
                 let channel = Int(bank.channel)
                 if bank.controller == 0 { msb[channel] = bank.value } else { lsb[channel] = bank.value }
-            case .program(let index, _, _):
-                let channel = Int(annotated[index].channel)
-                annotated[index].bankMSB = msb[channel]
-                annotated[index].bankLSB = lsb[channel]
+                bankIndex += 1
             }
+            let channel = Int(program.channel)
+            annotated[index].bankMSB = msb[channel]
+            annotated[index].bankLSB = lsb[channel]
         }
-        return annotated.sorted { $0.tick != $1.tick ? $0.tick < $1.tick : $0.order < $1.order }
+        return annotated
     }
 
     private static func parseFull(bytes: UnsafeBufferPointer<UInt8>) throws -> MIDIFileData {
