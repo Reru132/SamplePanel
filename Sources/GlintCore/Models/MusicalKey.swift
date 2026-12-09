@@ -568,10 +568,10 @@ private final class CoWBox<Value> {
 public struct FileMetadataRecord: Hashable, @unchecked Sendable {
     public static let currentMetadataVersion: Int = 2
     static let currentMIDIMetadataVersion: Int = 3
-    // Milestones in a shared version. v5 re-evaluates Root Note and Key; normal BPM
-    // estimates remain valid unless the new waveform model positively finds one event.
+    // Milestones in a shared version. v5 re-evaluates Root Note and Key; v7 re-evaluates
+    // BPM with weak-grid spectral rescue while leaving Key, Root Note and embeddings unchanged.
     static let rootAnalysisVersion = 5
-    static let bpmAnalysisVersion = 6
+    static let bpmAnalysisVersion = 7
     public static let currentKeyAnalysisVersion = 6
     public static let currentMusicalAnalysisVersion = max(bpmAnalysisVersion, rootAnalysisVersion, currentKeyAnalysisVersion)
     /// v2 = `-1 dBFS` peak-normalized `AudioFeaturePrint` (loudness-invariant across quiet and mastered samples).

@@ -276,7 +276,7 @@ struct AnalysisQueueTests {
             let authoritativeBPM = name == "both-tagged" || name == "bpm-tagged"
             let version = switch name {
             case "current": FileMetadataRecord.currentMusicalAnalysisVersion
-            case "strong", "bpm-tagged", "both-tagged", "short-current": 5
+            case "strong", "bpm-tagged", "both-tagged", "short-current": FileMetadataRecord.bpmAnalysisVersion - 1
             default: 4
             }
             rows.append(FileMetadataRecord(path: e.path, fileSize: e.fileSize, mtime: e.modificationTime,
@@ -306,7 +306,7 @@ struct AnalysisQueueTests {
         #expect(await index.schemaVersion() == 7)
         let pending = await index.pendingMusicalAnalysisEntries(activeLibraryIDs: [id])
         #expect(Set(pending.map(\.name)) == ["inferred.wav", "absent.wav", "weak.wav", "stationary.wav",
-                                          "embedded.wav", "strong.wav", "bpm-tagged.wav",
+                                          "embedded.wav", "strong.wav",
                                           "short.wav", "short-absent.wav", "corrupt.wav"])
         for row in rows { #expect(await index.metadata(forPath: row.path) == row) }
         #expect(await index.pendingEmbeddingEntries(activeLibraryIDs: [id]).isEmpty)
@@ -317,7 +317,7 @@ struct AnalysisQueueTests {
 
         let worker = coordinator(index, dir, id)
         let analyzed = await worker.analyzeFileOnDemand(entries[0], includeEmbedding: false)
-        #expect(analyzed.musicalAnalysisVersion == FileMetadataRecord.currentKeyAnalysisVersion)
+        #expect(analyzed.musicalAnalysisVersion == FileMetadataRecord.currentMusicalAnalysisVersion)
         #expect(analyzed.musicalKey == nil && analyzed.keyConfidence == nil)
         await worker.runFullPassSynchronously(includeEmbeddings: true, includeMusical: true)
         #expect(await index.pendingMusicalAnalysisEntries(activeLibraryIDs: [id]).isEmpty)
@@ -341,14 +341,10 @@ struct AnalysisQueueTests {
                 #expect(refreshed.musicalAnalysisVersion == current)
                 #expect(refreshed.musicalAnalysisStatus == row.musicalAnalysisStatus)
                 #expect(refreshed.musicalKey == nil && refreshed.rootNote?.midiNote == 36 && refreshed.rootNoteSource == .analyzed)
-            case "embedded", "strong", "bpm-tagged":
+            case "embedded", "strong":
                 #expect(refreshed.musicalAnalysisVersion == current)
                 #expect(refreshed.rootNote == row.rootNote && refreshed.rootNoteConfidence == row.rootNoteConfidence)
-                if row.title == "bpm-tagged" {
-                    #expect(refreshed.musicalKey == nil && refreshed.keySource == MetadataSource.none)
-                } else {
-                    #expect(refreshed.musicalKey == row.musicalKey && refreshed.keySource == row.keySource)
-                }
+                #expect(refreshed.musicalKey == row.musicalKey && refreshed.keySource == row.keySource)
             case "corrupt":
                 #expect(refreshed.musicalAnalysisStatus == .failed && refreshed.musicalAnalysisVersion == 4)
                 #expect(refreshed.musicalKey == row.musicalKey && refreshed.keyConfidence == row.keyConfidence)
