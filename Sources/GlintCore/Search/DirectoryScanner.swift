@@ -6,6 +6,8 @@ private struct ScanBatchAborted: Error {}
 /// Bounded producer/consumer pipe used to keep a flat directory scan from materializing
 /// every file before indexing begins. The consumer coalesces queued batches when scanning
 /// runs ahead, preserving a small first commit without paying per-small-batch commit cost.
+/// Coalescing is capped at 4096 entries so one SQLite writer transaction remains short enough
+/// for interactive searches during indexing.
 private final class ScanBatchPipe: @unchecked Sendable {
     private let condition = NSCondition()
     private let depth: Int
@@ -259,7 +261,7 @@ internal enum DirectoryScanner {
         if let pipe, let onBatch {
             consumer = Task.detached(priority: .utility) {
                 var isFirstDrain = true
-                let steadyDrainLimit = max(steadyBatchCount, min(8192, steadyBatchCount * 4))
+                let steadyDrainLimit = max(steadyBatchCount, min(4096, steadyBatchCount * 4))
                 while let group = pipe.dequeue(maxEntries: isFirstDrain ? batchSize : steadyDrainLimit) {
                     isFirstDrain = false
                     do {
