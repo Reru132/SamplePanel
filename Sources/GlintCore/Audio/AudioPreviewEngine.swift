@@ -136,8 +136,13 @@ private final class AudioOutputHost: @unchecked Sendable {
         cancelIdleWorkItemsLocked()
 
         if !configured {
-            let outputFormat = engine.outputNode.outputFormat(forBus: 0)
-            let rate = manualSampleRate ?? (outputFormat.sampleRate > 0 ? outputFormat.sampleRate : 48_000)
+            let rate: Double
+            if let manualSampleRate {
+                rate = manualSampleRate
+            } else {
+                let outputFormat = engine.outputNode.outputFormat(forBus: 0)
+                rate = outputFormat.sampleRate > 0 ? outputFormat.sampleRate : 48_000
+            }
             sampleRateBox.withLock { $0 = rate }
             renderer.setSampleRate(rate)
             renderer.volume = volume
@@ -156,11 +161,18 @@ private final class AudioOutputHost: @unchecked Sendable {
             }
             self.sourceNode = node
             engine.attach(node)
-            do { try engine.connectNode(node, to: engine.mainMixerNode, format: renderFormat) }
-            catch { engine.detach(node); sourceNode = nil; return false }
             if manualSampleRate != nil {
+                // Manual rendering must be enabled before touching the mixer/output nodes on
+                // machines without a usable CoreAudio output device.
                 do { try engine.enableManualRenderingMode(.offline, format: renderFormat, maximumFrameCount: 16384) }
                 catch { engine.detach(node); sourceNode = nil; return false }
+            }
+            do { try engine.connectNode(node, to: engine.mainMixerNode, format: renderFormat) }
+            catch {
+                if manualSampleRate != nil { engine.disableManualRenderingMode() }
+                engine.detach(node)
+                sourceNode = nil
+                return false
             }
             configured = true
         }
