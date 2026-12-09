@@ -149,7 +149,7 @@ struct AlgorithmicRedesignTests {
         let manager = LibraryManager(settingsStore: settings, searchIndex: index)
         let lib = try #require(settings.addLibrary(path: libRoot.path, displayName: "Lib"))
 
-        let initial = LibraryManager.scanDirectoryTree(rootPath: lib.path, library: lib)
+        let initial = await LibraryManager.scanDirectoryTree(rootPath: lib.path, library: lib)
         _ = try await index.sync(libraryID: lib.id, directory: nil, entries: initial, retainingCachesUnder: [])
         let entryA = try #require(initial.first(where: { $0.name == "A_Kick.wav" }))
 

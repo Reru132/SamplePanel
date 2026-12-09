@@ -30,6 +30,32 @@ public struct LibraryFileChange: Sendable {
     }
 }
 
+private final class ProgressivePublishCoalescer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let intervalNanos: UInt64
+    private var lastPublish: UInt64 = 0
+    private var pendingDirectories: Set<String> = []
+
+    init(interval: CFTimeInterval) {
+        intervalNanos = UInt64(interval * 1_000_000_000)
+    }
+
+    func add(_ directories: [String]) -> [String] {
+        lock.lock()
+        pendingDirectories.formUnion(directories)
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard lastPublish == 0 || now - lastPublish >= intervalNanos else {
+            lock.unlock()
+            return []
+        }
+        lastPublish = now
+        let flushed = Array(pendingDirectories)
+        pendingDirectories.removeAll()
+        lock.unlock()
+        return flushed
+    }
+}
+
 /// Manages registered libraries, background indexing, FSEvents incremental updates,
 /// external volume mount/unmount resilience, and hybrid folder/search queries.
 public final class LibraryManager: @unchecked Sendable {
@@ -360,11 +386,35 @@ public final class LibraryManager: @unchecked Sendable {
         for directory in scopes.sorted(by: { $0.count < $1.count }) {
             if complete.contains(where: { LibraryFolder.contains(directory, under: $0) }) { continue }
             do {
-                let entries = try DirectoryScanner.scanCompleteTree(rootPath: directory, library: library, excluding: excluded, progress: progress)
-                let didChange = try await searchIndex.sync(libraryID: library.id, directory: directory == root ? nil : directory,
-                                                          entries: entries, retainingCachesUnder: excluded)
-                changed = changed || didChange
-                complete.append(directory)
+                let token = try await searchIndex.beginProgressiveScan(libraryID: library.id, directory: directory == root ? nil : directory)
+                do {
+                    let publishCoalescer = ProgressivePublishCoalescer(interval: 0.12)
+                    _ = try await DirectoryScanner.scanCompleteTreeBatches(
+                        rootPath: directory, library: library, excluding: excluded, progress: progress,
+                        batchSize: 256, steadyBatchSize: 2048
+                    ) { batch in
+                        let batchChanged = try await self.searchIndex.ingestProgressiveScanBatch(
+                            token: token, libraryID: library.id, entries: batch
+                        )
+                        guard batchChanged, !Task.isCancelled else { return }
+                        let directories = publishCoalescer.add(batch.map { ($0.path as NSString).deletingLastPathComponent })
+                        guard !directories.isEmpty else { return }
+                        let event = LibraryFileChange(
+                            directories: directories,
+                            includesDescendants: false,
+                            mayChangeOutline: false
+                        )
+                        self.publishReconciliation(event, indexChanged: false, publishTree: true)
+                    }
+                    let scanChanged = try await searchIndex.finishProgressiveScan(
+                        token: token, retainingCachesUnder: excluded
+                    )
+                    changed = changed || scanChanged
+                    complete.append(directory)
+                } catch {
+                    await searchIndex.abortProgressiveScan(token: token)
+                    throw error
+                }
             } catch is CancellationError { throw CancellationError() }
             catch { failure = error }
         }
@@ -694,7 +744,7 @@ public final class LibraryManager: @unchecked Sendable {
         rootPath: String,
         library: LibraryFolder,
         progress: ((Int) -> Void)? = nil
-    ) -> [FileEntry] {
-        (try? DirectoryScanner.scanCompleteTree(rootPath: rootPath, library: library, excluding: [], progress: progress)) ?? []
+    ) async -> [FileEntry] {
+        (try? await DirectoryScanner.scanCompleteTree(rootPath: rootPath, library: library, excluding: [], progress: progress)) ?? []
     }
 }

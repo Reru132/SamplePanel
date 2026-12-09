@@ -9,12 +9,14 @@ public enum SearchIndexError: Error, LocalizedError {
     case openFailed(String)
     case prepareFailed(String)
     case stepFailed(String)
+    case invalidProgressiveScan
 
     public var errorDescription: String? {
         switch self {
         case .openFailed(let msg): return "SQLite open failed: \(msg)"
         case .prepareFailed(let msg): return "SQLite prepare failed: \(msg)"
         case .stepFailed(let msg): return "SQLite step failed: \(msg)"
+        case .invalidProgressiveScan: return "Progressive index scan is no longer active."
         }
     }
 }
@@ -286,6 +288,11 @@ public actor SQLiteSearchIndex {
     private var db: OpaquePointer?
     private let databasePath: String
     private var stmtCache: [String: OpaquePointer] = [:]
+    private struct ProgressiveScanState {
+        var remainingExisting: [String: ExistingFileSignature]
+        var upsertedCount = 0
+    }
+    private var activeProgressiveScans: [UUID: ProgressiveScanState] = [:]
 
     // Monotonic local generation bumped only when `files` or `audio_embeddings` changes, paired with
     // `PRAGMA data_version` for cross-connection visibility so unrelated writes (usage/metadata) never evict similarity snapshots.
@@ -674,6 +681,12 @@ public actor SQLiteSearchIndex {
         let mtime: TimeInterval
     }
 
+    private static func entry(_ entry: FileEntry, matches old: ExistingFileSignature) -> Bool {
+        old.libraryName == (entry.libraryName ?? "") && old.name == entry.name
+            && old.displayParentPath == entry.displayParentPath && old.category == entry.category.rawValue
+            && AnalysisAuthority.signaturesMatch(old.fileSize, old.mtime, entry.fileSize, entry.modificationTime)
+    }
+
     /// Call only with a complete observation. An incomplete walk is not evidence of removal.
     @discardableResult
     public func syncLibrary(libraryID: UUID, entries: [FileEntry]) throws -> Bool {
@@ -691,11 +704,7 @@ public actor SQLiteSearchIndex {
         var existing = try existingSignatures(libraryID: libraryID, directory: directory, db: db)
         var upserts: [FileEntry] = []
         for entry in entries where entry.isSupportedMusicFile && entry.libraryID == libraryID {
-            if let old = existing.removeValue(forKey: entry.path),
-               AnalysisAuthority.signaturesMatch(old.fileSize, old.mtime, entry.fileSize, entry.modificationTime),
-               old.name == entry.name, old.displayParentPath == entry.displayParentPath,
-               old.libraryName == (entry.libraryName ?? ""),
-               old.category == entry.category.rawValue { continue }
+            if let old = existing.removeValue(forKey: entry.path), Self.entry(entry, matches: old) { continue }
             upserts.append(entry)
         }
         guard !upserts.isEmpty || !existing.isEmpty else { return false }
@@ -751,6 +760,81 @@ public actor SQLiteSearchIndex {
         guard !actualUpserts.isEmpty || !actualDeletes.isEmpty else { return false }
         try applyFileMutations(upserts: actualUpserts, removed: actualDeletes, retainingCachesUnder: roots, db: db)
         return true
+    }
+
+    // MARK: - Progressive Complete-Scan Ingestion
+
+    /// Captures the pre-scan index contents once. Batches remove scanned paths from that map;
+    /// only `finishProgressiveScan` may treat whatever remains as evidence of removal.
+    func beginProgressiveScan(libraryID: UUID, directory: String? = nil) throws -> UUID {
+        guard let db else { throw SearchIndexError.openFailed("Database closed") }
+        let existing = try existingSignatures(libraryID: libraryID, directory: directory, db: db)
+        var token = UUID()
+        while activeProgressiveScans.keys.contains(token) { token = UUID() }
+        activeProgressiveScans[token] = ProgressiveScanState(remainingExisting: existing)
+        return token
+    }
+
+    /// Commits one newly scanned batch. Returning false means the batch exactly matched the committed index.
+    @discardableResult
+    func ingestProgressiveScanBatch(token: UUID, libraryID: UUID, entries: [FileEntry]) throws -> Bool {
+        guard let db, var scanState = activeProgressiveScans[token] else { throw SearchIndexError.invalidProgressiveScan }
+        try Task.checkCancellation()
+        let scanned = entries.filter { $0.isSupportedMusicFile && $0.libraryID == libraryID }
+        guard !scanned.isEmpty else { return false }
+
+        var changed: [FileEntry] = []
+        for entry in scanned {
+            if let old = scanState.remainingExisting.removeValue(forKey: entry.path), Self.entry(entry, matches: old) {
+                continue
+            }
+            changed.append(entry)
+        }
+        scanState.upsertedCount += changed.count
+        activeProgressiveScans[token] = scanState
+        guard !changed.isEmpty else { return false }
+
+        try Self.withTransaction(db: db) {
+            try insertEntries(changed, db: db)
+            if Self.hasAnyDerivedRows(db: db) {
+                try refreshAnalysisFlags(paths: changed.map(\.path), db: db)
+            }
+            try Task.checkCancellation()
+        }
+        similarityGeneration &+= 1
+        return true
+    }
+
+    /// Deletes files present before the scan but absent from its complete result. The caller must
+    /// invoke this only after the tree walk and identity verification finish.
+    @discardableResult
+    func finishProgressiveScan(token: UUID, retainingCachesUnder roots: [String]) throws -> Bool {
+        guard let db, let scanState = activeProgressiveScans[token] else { throw SearchIndexError.invalidProgressiveScan }
+        var removed: [String] = []
+        do {
+            try Task.checkCancellation()
+            removed = Array(scanState.remainingExisting.keys)
+            guard !removed.isEmpty || scanState.upsertedCount >= 256 else {
+                activeProgressiveScans.removeValue(forKey: token)
+                return scanState.upsertedCount > 0
+            }
+            try Self.withTransaction(db: db) {
+                try deleteFileRows(paths: removed, db: db)
+                try pruneAnalysisCaches(paths: removed.filter { path in !roots.contains { LibraryFolder.contains(path, under: $0) } }, db: db)
+                if !removed.isEmpty || scanState.upsertedCount >= 256 { try Self.execSQL("ANALYZE files;", db: db) }
+                try Task.checkCancellation()
+            }
+            activeProgressiveScans.removeValue(forKey: token)
+        } catch {
+            activeProgressiveScans.removeValue(forKey: token)
+            throw error
+        }
+        if !removed.isEmpty { similarityGeneration &+= 1 }
+        return !removed.isEmpty || scanState.upsertedCount > 0
+    }
+
+    func abortProgressiveScan(token: UUID) {
+        activeProgressiveScans.removeValue(forKey: token)
     }
 
     private func applyFileMutations(upserts: [FileEntry], removed: [String], retainingCachesUnder roots: [String], db: OpaquePointer) throws {

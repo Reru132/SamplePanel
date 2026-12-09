@@ -1,6 +1,86 @@
 import Darwin
 import Foundation
 
+private struct ScanBatchAborted: Error {}
+
+/// Bounded producer/consumer pipe used to keep a flat directory scan from materializing
+/// every file before indexing begins. The consumer coalesces queued batches when scanning
+/// runs ahead, preserving a small first commit without paying per-small-batch commit cost.
+private final class ScanBatchPipe: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let depth: Int
+    private var batches: [[FileEntry]] = []
+    private var finished = false
+    private var aborted = false
+
+    init(depth: Int) {
+        self.depth = max(1, depth)
+    }
+
+    func enqueue(_ batch: [FileEntry]) throws {
+        condition.lock()
+        while !aborted && batches.count >= depth {
+            if Task.isCancelled {
+                condition.unlock()
+                throw CancellationError()
+            }
+            _ = condition.wait(until: Date().addingTimeInterval(0.05))
+        }
+        if Task.isCancelled {
+            condition.unlock()
+            throw CancellationError()
+        }
+        if aborted {
+            condition.unlock()
+            throw ScanBatchAborted()
+        }
+        batches.append(batch)
+        condition.signal()
+        condition.unlock()
+    }
+
+    func finish() {
+        condition.lock()
+        finished = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func abort() {
+        condition.lock()
+        aborted = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// Drains queued batches up to `maxEntries` when the scan has run ahead of the consumer.
+    func dequeue(maxEntries: Int) -> [[FileEntry]]? {
+        condition.lock()
+        while !aborted && batches.isEmpty && !finished {
+            condition.wait()
+        }
+        if aborted {
+            condition.unlock()
+            return nil
+        }
+        guard !batches.isEmpty else {
+            condition.unlock()
+            return nil
+        }
+        var group: [[FileEntry]] = []
+        var entryCount = 0
+        while let next = batches.first,
+              group.isEmpty || entryCount + next.count <= maxEntries {
+            group.append(batches.removeFirst())
+            entryCount += next.count
+            if entryCount >= maxEntries { break }
+        }
+        condition.broadcast()
+        condition.unlock()
+        return group
+    }
+}
+
 /// Low-overhead POSIX/`getattrlistbulk(2)` filesystem scanner backing directory browsing,
 /// library tree indexing, sidebar subdirectory enumeration, and unregistered folder search.
 internal enum DirectoryScanner {
@@ -116,51 +196,166 @@ internal enum DirectoryScanner {
         library: LibraryFolder,
         excluding: [String],
         progress: ((Int) -> Void)?
-    ) throws -> [FileEntry] {
+    ) async throws -> [FileEntry] {
+        try await scanCompleteTreeImpl(
+            rootPath: rootPath, library: library, excluding: excluding, progress: progress,
+            collectEntries: true, batchSize: 0, steadyBatchSize: nil, onBatch: nil
+        ).entries
+    }
+
+    /// Complete tree walk that publishes bounded file batches before the walk finishes.
+    /// `batchSize` governs the first batch for earliest visibility; `steadyBatchSize` bounds later batches.
+    /// Slow scans also flush about every 200 ms so network-backed libraries become visible incrementally.
+    /// The caller must not treat an individual batch as evidence of removal.
+    static func scanCompleteTreeBatches(
+        rootPath: String,
+        library: LibraryFolder,
+        excluding: [String],
+        progress: ((Int) -> Void)?,
+        batchSize: Int,
+        steadyBatchSize: Int? = nil,
+        onBatch: @escaping @Sendable ([FileEntry]) async throws -> Void
+    ) async throws -> Int {
+        try await scanCompleteTreeImpl(
+            rootPath: rootPath, library: library, excluding: excluding, progress: progress,
+            collectEntries: false, batchSize: batchSize, steadyBatchSize: steadyBatchSize, onBatch: onBatch
+        ).fileCount
+    }
+
+    private static func scanCompleteTreeImpl(
+        rootPath: String,
+        library: LibraryFolder,
+        excluding: [String],
+        progress: ((Int) -> Void)?,
+        collectEntries: Bool,
+        batchSize: Int,
+        steadyBatchSize: Int? = nil,
+        onBatch: (@Sendable ([FileEntry]) async throws -> Void)?
+    ) async throws -> (entries: [FileEntry], fileCount: Int) {
         let standardizedRoot = LibraryFolder.normalizePath(rootPath)
         let rootIdentity = try directoryIdentity(library.path)
-        if excluding.contains(where: { LibraryFolder.contains(standardizedRoot, under: $0) }) { return [] }
+        if excluding.contains(where: { LibraryFolder.contains(standardizedRoot, under: $0) }) { return ([], 0) }
         let scopeIdentity = try directoryIdentity(standardizedRoot)
 
         var ancestor = standardizedRoot
         while ancestor != library.path {
-            if try !isVisibleIndexableDirectory(ancestor) { return [] }
+            if try !isVisibleIndexableDirectory(ancestor) { return ([], 0) }
             guard LibraryFolder.contains(ancestor, under: library.path) else { throw CocoaError(.fileReadInvalidFileName) }
             ancestor = (ancestor as NSString).deletingLastPathComponent
         }
 
         var entries: [FileEntry] = []
-        entries.reserveCapacity(512)
-        var stack = [standardizedRoot]
+        if collectEntries { entries.reserveCapacity(512) }
+        var batch: [FileEntry] = []
+        let steadyBatchCount = max(batchSize, steadyBatchSize ?? batchSize)
+        var currentBatchCount = batchSize
+        var batchStartedAt = DispatchTime.now().uptimeNanoseconds
+        var filesSinceTimeCheck = 0
+        if batchSize > 0 { batch.reserveCapacity(steadyBatchCount) }
+        var fileCount = 0
 
-        while let currentDir = stack.popLast() {
-            try Task.checkCancellation()
-            if excluding.contains(where: { LibraryFolder.contains(currentDir, under: $0) }) { continue }
-            let displayParent = LibraryManager.displayParentPath(forParent: currentDir, library: library)
-            let isIRDir = MusicFileCategory.isImpulseResponseDirectory(currentDir)
-            let prefix = currentDir == "/" ? "/" : currentDir + "/"
-            var subdirs: [String] = []
-
-            try scanDirectoryEntries(at: currentDir, followSymlinks: false, isIRDir: isIRDir) { item in
-                try Task.checkCancellation()
-                let path = prefix + item.name
-                if item.isDirectory {
-                    if !excluding.contains(where: { LibraryFolder.contains(path, under: $0) }) { subdirs.append(path) }
-                } else {
-                    entries.append(makeEntry(item, path: path, parent: currentDir, displayParent: displayParent, library: library))
-                    progress?(entries.count)
+        let pipe = batchSize > 0 && onBatch != nil ? ScanBatchPipe(depth: 4) : nil
+        var consumer: Task<Void, Error>?
+        if let pipe, let onBatch {
+            consumer = Task.detached(priority: .utility) {
+                var isFirstDrain = true
+                let steadyDrainLimit = max(steadyBatchCount, min(8192, steadyBatchCount * 4))
+                while let group = pipe.dequeue(maxEntries: isFirstDrain ? batchSize : steadyDrainLimit) {
+                    isFirstDrain = false
+                    do {
+                        let ready: [FileEntry]
+                        if group.count == 1 {
+                            ready = group[0]
+                        } else {
+                            var merged: [FileEntry] = []
+                            merged.reserveCapacity(group.reduce(0) { $0 + $1.count })
+                            for batch in group { merged.append(contentsOf: batch) }
+                            ready = merged
+                        }
+                        try await onBatch(ready)
+                    } catch {
+                        pipe.abort()
+                        throw error
+                    }
                 }
-                return true
             }
-            for sub in subdirs.reversed() { stack.append(sub) }
         }
 
-        try Task.checkCancellation()
-        guard try directoryIdentity(standardizedRoot) == scopeIdentity,
-              try directoryIdentity(library.path) == rootIdentity else {
-            throw CocoaError(.fileReadUnknown)
+        var scanError: Error?
+        do {
+            var stack = [standardizedRoot]
+            while let currentDir = stack.popLast() {
+                try Task.checkCancellation()
+                if excluding.contains(where: { LibraryFolder.contains(currentDir, under: $0) }) { continue }
+                let displayParent = LibraryManager.displayParentPath(forParent: currentDir, library: library)
+                let isIRDir = MusicFileCategory.isImpulseResponseDirectory(currentDir)
+                let prefix = currentDir == "/" ? "/" : currentDir + "/"
+                var subdirs: [String] = []
+
+                try scanDirectoryEntries(at: currentDir, followSymlinks: false, isIRDir: isIRDir) { item in
+                    try Task.checkCancellation()
+                    let path = prefix + item.name
+                    if item.isDirectory {
+                        if !excluding.contains(where: { LibraryFolder.contains(path, under: $0) }) { subdirs.append(path) }
+                    } else {
+                        let entry = makeEntry(item, path: path, parent: currentDir, displayParent: displayParent, library: library)
+                        fileCount += 1
+                        if collectEntries { entries.append(entry) }
+                        if let pipe {
+                            batch.append(entry)
+                            filesSinceTimeCheck += 1
+                            var shouldFlush = batch.count >= currentBatchCount
+                            if !shouldFlush && filesSinceTimeCheck >= 64 {
+                                filesSinceTimeCheck = 0
+                                shouldFlush = DispatchTime.now().uptimeNanoseconds - batchStartedAt >= 200_000_000
+                            }
+                            if shouldFlush {
+                                let ready = batch
+                                batch.removeAll(keepingCapacity: true)
+                                try pipe.enqueue(ready)
+                                currentBatchCount = steadyBatchCount
+                                batchStartedAt = DispatchTime.now().uptimeNanoseconds
+                                filesSinceTimeCheck = 0
+                            }
+                        }
+                        progress?(fileCount)
+                    }
+                    return true
+                }
+                for sub in subdirs.reversed() { stack.append(sub) }
+            }
+
+            if let pipe, !batch.isEmpty {
+                let ready = batch
+                batch.removeAll(keepingCapacity: true)
+                try pipe.enqueue(ready)
+            }
+            try Task.checkCancellation()
+            guard try directoryIdentity(standardizedRoot) == scopeIdentity,
+                  try directoryIdentity(library.path) == rootIdentity else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            pipe?.finish()
+        } catch {
+            scanError = error
+            if error is CancellationError { consumer?.cancel() }
+            pipe?.abort()
         }
-        return entries
+
+        if let consumer {
+            do {
+                try await withTaskCancellationHandler {
+                    try await consumer.value
+                } onCancel: {
+                    consumer.cancel()
+                    pipe?.abort()
+                }
+            } catch {
+                throw error
+            }
+        }
+        if let scanError { throw scanError }
+        return (entries, fileCount)
     }
 
     static func searchUnregisteredFolder(
