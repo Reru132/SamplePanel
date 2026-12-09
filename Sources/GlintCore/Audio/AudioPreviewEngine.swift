@@ -469,8 +469,13 @@ public final class AudioPreviewEngine: @unchecked Sendable {
         audio.measuredLoudnessGain.store(target, ordering: .releasing)
         audio.hasFinalLoudnessMeasurement.store(true, ordering: .releasing)
         loudnessGainCache.setValue(target, forKey: key, cost: 1)
-        if isLoudnessMatchingEnabled {
-            audio.previewGain.store(target, ordering: .releasing)
+        applyPreviewGainIfLoudnessEnabled(target, for: audio)
+    }
+
+    private func applyPreviewGainIfLoudnessEnabled(_ gain: Float, for audio: StreamableStereoAudio) {
+        state.withLock { s in
+            guard s.loudnessMatchingEnabled else { return }
+            audio.previewGain.store(gain, ordering: .releasing)
         }
     }
 
@@ -862,9 +867,7 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                 if req.loudnessMatchingEnabled && !hit.hasFinalLoudnessMeasurement.load(ordering: .acquiring) {
                     if let cachedLoudnessGain {
                         hit.measuredLoudnessGain.store(cachedLoudnessGain, ordering: .releasing)
-                        if self.isLoudnessMatchingEnabled {
-                            hit.previewGain.store(cachedLoudnessGain, ordering: .releasing)
-                        }
+                        self.applyPreviewGainIfLoudnessEnabled(cachedLoudnessGain, for: hit)
                         hit.hasFinalLoudnessMeasurement.store(true, ordering: .releasing)
                     } else {
                         self.waveformQueue.async { [weak self, weak hit] in
@@ -1186,9 +1189,7 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                 guard measured.measuredFrames > 0 else { return }
                 audio.measuredLoudnessGain.store(measured.targetGain, ordering: .releasing)
                 audio.hasFinalLoudnessMeasurement.store(true, ordering: .releasing)
-                if self.isLoudnessMatchingEnabled {
-                    audio.previewGain.store(measured.targetGain, ordering: .releasing)
-                }
+                self.applyPreviewGainIfLoudnessEnabled(measured.targetGain, for: audio)
                 self.loudnessGainCache.setValue(
                     measured.targetGain,
                     forKey: self.loudnessKey(fileKey: request.fileKey, sampleRate: request.sampleRate, decision: decision),
