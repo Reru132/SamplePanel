@@ -281,7 +281,7 @@ private struct SQLRow {
 public actor SQLiteSearchIndex {
     /// Bump when the persisted search projection, cache schema or analysis output changes.
     /// `file_usage` is user data and is not versioned with these derived tables.
-    public static let currentSchemaVersion: Int32 = 8
+    public static let currentSchemaVersion: Int32 = 9
 
     private var db: OpaquePointer?
     private let databasePath: String
