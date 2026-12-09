@@ -391,7 +391,7 @@ struct MIDIPreviewTimingTests {
         let seekElapsed = ContinuousClock.now - seekStart
         let seekMs = Double(seekElapsed.components.attoseconds) / 1e15 + Double(seekElapsed.components.seconds) * 1000
         print(String(format: "[BENCH] 10,000-event MIDI parse=%.2f ms, compressed seek reconstruction=%.3f ms/seek", parseMs, seekMs / 100))
-        #expect(sent < 2_000) // 100 seeks must not replay the 1,000,000 scanned automation events.
+        #expect(sent < 2_000) // 100 seeks must not replay the 500,000 scanned automation events.
         #expect(seekMs / 100 < 20)
     }
 
