@@ -14,10 +14,8 @@ public enum MetadataExtractor {
             path: entry.path,
             fileSize: entry.fileSize,
             mtime: entry.modificationTime,
-            metadataVersion: FileMetadataRecord.currentMetadataVersion,
             formatLabel: entry.fileExtension.isEmpty ? entry.category.displayName : entry.fileExtension.uppercased(),
-            musicalAnalysisStatus: .notApplicable,
-            musicalAnalysisVersion: 0,
+            musicalAnalysisStatus: entry.category == .audio ? .pending : .notApplicable,
             updatedAt: Date().timeIntervalSince1970
         )
 
@@ -34,8 +32,6 @@ public enum MetadataExtractor {
 
     private static func extractMIDI(entry: FileEntry, into record: inout FileMetadataRecord) {
         record.formatLabel = "MIDI"
-        record.musicalAnalysisStatus = .notApplicable
-        record.metadataVersion = FileMetadataRecord.currentMIDIMetadataVersion
         if let meta = try? MIDIFileParser.parseMetadata(url: entry.url) {
             if meta.noteCount > 0 && meta.duration > 0 { record.midiPreviewBPM = meta.bpm }
             record.duration = meta.duration
@@ -127,14 +123,8 @@ public enum MetadataExtractor {
         if record.rootNoteSource == .embedded && record.rootNoteConfidence == nil { record.rootNoteConfidence = 1.0 }
         applyFilenameMetadata(fileName: entry.name, into: &record)
 
-        if entry.category == .impulseResponse {
-            record.musicalAnalysisStatus = .notApplicable
-        } else if record.duration == nil {
-            record.musicalAnalysisStatus = .pending
-        } else {
-            let initial = AnalysisAuthority.initialMusicalAnalysisStatus(for: record)
-            record.musicalAnalysisStatus = initial.status
-            record.musicalAnalysisVersion = initial.version
+        if entry.category == .audio {
+            record.musicalAnalysisStatus = AnalysisAuthority.initialMusicalAnalysisStatus(for: record)
         }
     }
 

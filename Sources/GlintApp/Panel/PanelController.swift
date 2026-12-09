@@ -299,7 +299,4 @@ public final class PanelController: NSObject, NSWindowDelegate, GlintPanelIntera
             globalMouseMonitor = nil
         }
     }
-
-    // Window geometry is derived at invocation. Keep legacy panelWidth/panelHeight in persisted
-    // state for compatibility, but do not overwrite them with programmatic display fitting.
 }

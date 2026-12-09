@@ -370,7 +370,7 @@ struct MetadataAndQueryTests {
         #expect(sqlite3_exec(rawDB, preV4SQL, nil, nil, nil) == SQLITE_OK)
         sqlite3_close(rawDB)
 
-        // Open with schema v4 SQLiteSearchIndex -> regenerable caches reset cleanly, user `file_usage` strictly preserved!
+        // Current schema replaces the derived tables without migrating their rows.
         let index = try SQLiteSearchIndex(databaseURL: dbURL)
         #expect(await index.schemaVersion() == SQLiteSearchIndex.currentSchemaVersion)
         #expect(await index.fileCount() == 0)
@@ -381,6 +381,7 @@ struct MetadataAndQueryTests {
         let preservedUsage = await index.usageStats(forPath: "/OldLib/Classic Kick.wav")
         #expect(preservedUsage?.useCount == 7)
         #expect(preservedUsage?.firstUsedAt == 1690000000.0)
+        #expect(preservedUsage?.lastUsedAt == 1700000000.0)
         #expect(await index.usageHistoryCount() == 1)
 
         // Re-populate via syncLibrary + current caches, then verify unchanged rescan preserves metadata, embedding & usage
@@ -413,10 +414,17 @@ struct MetadataAndQueryTests {
         #expect(await index.embeddingVectorRecord(forPath: "/OldLib/Classic Kick.wav")?.modelVersion == FileMetadataRecord.currentEmbeddingModelVersion)
         #expect(await index.usageStats(forPath: "/OldLib/Classic Kick.wav")?.useCount == 8)
 
-        // Existing user settings.json missing newer optional keys still decodes safely preserving libraries/allowedApps
-        let existingSettingsJSON = #"{"activationMode":"allowlist","allowedApps":[],"libraries":[],"launchAtLogin":false}"#
-        let decodedSettings = try JSONDecoder().decode(AppSettings.self, from: Data(existingSettingsJSON.utf8))
-        #expect(decodedSettings.backgroundAnalysisEnabled == true)
+        // Protect registered folders and preferences independently of the disposable index projection.
+        let settingsURL = tmpDir.appendingPathComponent("settings.json")
+        let settingsData = Data("""
+            {"activationMode":"allowlist","allowedApps":[],"libraries":[{"id":"\(libID.uuidString)","path":"/OldLib",
+            "displayName":"OldLib","addedDate":0}],"launchAtLogin":true}
+            """.utf8)
+        try settingsData.write(to: settingsURL)
+        let settings = SettingsStore(storageURL: settingsURL).settings
+        #expect(settings.libraries.map(\.id) == [libID])
+        #expect(settings.libraries.first?.path == "/OldLib" && settings.launchAtLogin && settings.backgroundAnalysisEnabled)
+        #expect(try Data(contentsOf: settingsURL) == settingsData)
     }
 
     // MARK: - Binary Fixture Builders

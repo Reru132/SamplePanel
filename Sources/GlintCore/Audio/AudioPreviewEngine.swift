@@ -83,7 +83,7 @@ private final class AudioOutputHost: @unchecked Sendable {
     private let midiReadyFlag = Atomic<Bool>(false)
 
     private var configured = false
-    private var midiSamplersAttached = false
+    private var midiConnected = false
     private var sourceNode: AVAudioSourceNode?
     private var idlePauseWorkItem: DispatchWorkItem?
     private var idleStopWorkItem: DispatchWorkItem?
@@ -149,7 +149,8 @@ private final class AudioOutputHost: @unchecked Sendable {
             }
             self.sourceNode = node
             engine.attach(node)
-            _ = try? engine.connectNode(node, to: engine.mainMixerNode, format: renderFormat)
+            do { try engine.connectNode(node, to: engine.mainMixerNode, format: renderFormat) }
+            catch { engine.detach(node); sourceNode = nil; return false }
             if manualSampleRate != nil {
                 do { try engine.enableManualRenderingMode(.offline, format: renderFormat, maximumFrameCount: 16384) }
                 catch { engine.detach(node); sourceNode = nil; return false }
@@ -157,14 +158,13 @@ private final class AudioOutputHost: @unchecked Sendable {
             configured = true
         }
 
-        if needsMIDI && !midiSamplersAttached {
-            let (melodic, percussion) = midiPlayer.ensureSamplers()
-            if melodic.engine !== engine { engine.attach(melodic) }
-            if percussion.engine !== engine { engine.attach(percussion) }
-            _ = try? engine.connectNode(melodic, to: engine.mainMixerNode, format: nil)
-            _ = try? engine.connectNode(percussion, to: engine.mainMixerNode, format: nil)
+        if needsMIDI && !midiConnected {
+            guard let instrument = midiPlayer.ensureInstrument() else { return false }
+            if instrument.engine !== engine { engine.attach(instrument) }
+            do { try engine.connectNode(instrument, to: engine.mainMixerNode, format: nil) }
+            catch { engine.detach(instrument); return false }
             midiPlayer.volume = volume
-            midiSamplersAttached = true
+            midiConnected = true
         }
 
         if !engine.isRunning {
@@ -173,7 +173,7 @@ private final class AudioOutputHost: @unchecked Sendable {
         }
         let running = engine.isRunning
         runningFlag.store(running, ordering: .releasing)
-        midiReadyFlag.store(running && midiSamplersAttached, ordering: .releasing)
+        midiReadyFlag.store(running && midiConnected, ordering: .releasing)
         return running
     }
 
@@ -267,7 +267,7 @@ private final class AudioOutputHost: @unchecked Sendable {
                 self.sourceNode = nil
             }
             self.configured = false
-            self.midiSamplersAttached = false
+            self.midiConnected = false
             self.runningFlag.store(false, ordering: .releasing)
             self.midiReadyFlag.store(false, ordering: .releasing)
             self.onConfigurationReset?()
@@ -317,6 +317,8 @@ public final class AudioPreviewEngine: @unchecked Sendable {
 
     private let state = Mutex(SessionState())
     private let decodeQueue = DispatchQueue(label: "com.glint.audio.decode", qos: .userInteractive, attributes: .concurrent)
+    // Bound file-waveform I/O/decoder work independently of preroll and normal audio requests.
+    private let waveformQueue = DispatchQueue(label: "com.glint.audio.waveform", qos: .userInitiated)
     private let midiPlayer = MIDIPlayer()
     private let renderer: AudioVoiceRenderer
     private let host: AudioOutputHost
@@ -667,9 +669,10 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                 return .handledSync(scheduleIdleIfStopped: false)
             }
 
-            // O(1) MIDI scrub fast path: already-loaded score with warm samplers skips engineQueue hops.
+            // A small, warm MIDI score can be chased without a queue hop.
             if entry.isPreviewableMIDI,
                case .midi(let score, true) = s.activeMedia,
+               !score.prefersAsyncSeek,
                case .midi(let displayed, _) = s.currentContent, displayed.path == entry.path,
                host.isMIDIReadyAndRunning {
                 let timing = MIDIPreviewTiming(data: score.data, config: s.currentTempoConfig)
@@ -760,7 +763,13 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                 let sourceDur = original?.metadata.duration ?? metadata?.duration ?? (hit.playbackDuration * (decision.stretchParameters?.rate ?? 1.0))
                 if self.publishAudio(hit, sourceDuration: sourceDur, wave: wave, state: decision.previewTempoState, start: start, request: req),
                    wave == nil {
-                    self.decodeQueue.async { [weak self] in self?.finishWaveform(for: hit, request: req) }
+                    if Self.canReuseSourcePCM(hit, decision: decision) {
+                        self.decodeQueue.async { [weak self, weak hit] in
+                            if let hit { self?.finishPCMOverview(for: hit) }
+                        }
+                    } else {
+                        self.enqueueFileOverview(for: hit, entry: entry)
+                    }
                 }
                 return
             }
@@ -772,12 +781,10 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                         shouldContinueLoop: { [weak self] in self?.loopEnabled ?? false },
                         present: { [weak self] audio, finalDecision, start, isLong, sourceDuration in
                             guard let self else { return }
-                            _ = self.publishAudio(audio, sourceDuration: sourceDuration, wave: wave,
-                                                  state: finalDecision.previewTempoState, start: start, request: req)
-                            if wave == nil && isLong {
-                                self.decodeQueue.async { [weak self] in
-                                    self?.finishWaveform(for: audio, request: req, fromDisk: true)
-                                }
+                            if self.publishAudio(audio, sourceDuration: sourceDuration, wave: wave,
+                                                 state: finalDecision.previewTempoState, start: start, request: req),
+                               wave == nil, isLong || !Self.canReuseSourcePCM(audio, decision: finalDecision) {
+                                self.enqueueFileOverview(for: audio, entry: entry)
                             }
                         },
                         cache: { [weak self] audio, finalDecision in
@@ -789,8 +796,10 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                                 self.pcmCache.setValue(audio, forKey: req.fileKey, cost: bytes)
                             }
                         },
-                        completed: { [weak self] audio in
-                            if wave == nil { self?.finishWaveform(for: audio, request: req) }
+                        completed: { [weak self] audio, finalDecision in
+                            if wave == nil, Self.canReuseSourcePCM(audio, decision: finalDecision) {
+                                self?.finishPCMOverview(for: audio)
+                            }
                         })
                 } catch AudioTimeStretchError.cancelled {
                     return
@@ -804,7 +813,7 @@ public final class AudioPreviewEngine: @unchecked Sendable {
     private static func decodeAudio(
         _ request: AudioRequest, original: StreamableStereoAudio?, keepGoing: @escaping () -> Bool, shouldContinueLoop: @escaping () -> Bool,
         present: @escaping (StreamableStereoAudio, TempoAdaptationDecision, Int, Bool, TimeInterval) -> Void,
-        cache: (StreamableStereoAudio, TempoAdaptationDecision) -> Void, completed: (StreamableStereoAudio) -> Void
+        cache: (StreamableStereoAudio, TempoAdaptationDecision) -> Void, completed: (StreamableStereoAudio, TempoAdaptationDecision) -> Void
     ) throws {
         let sampleRate = request.sampleRate
         let preroll = max(1, Int(sampleRate * 0.5))
@@ -821,7 +830,7 @@ public final class AudioPreviewEngine: @unchecked Sendable {
             : request.decision
         if !decision.willStretch, let original {
             present(original, decision, frame(for: request.startNormalized, total: original.loadedFrames), false, sourceMeta.duration)
-            completed(original)
+            completed(original, decision)
             return
         }
         let rate = decision.stretchParameters?.rate
@@ -932,7 +941,7 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                 audio.markFinal()
                 cache(audio, decision)
                 if !published { present(audio, decision, frame(for: request.startNormalized, total: audio.loadedFrames), false, sourceMeta.duration) }
-                completed(audio)
+                completed(audio, decision)
                 return
             }
         }
@@ -971,18 +980,41 @@ public final class AudioPreviewEngine: @unchecked Sendable {
         return result.committed
     }
 
-    private func finishWaveform(for audio: StreamableStereoAudio, request: AudioRequest, fromDisk: Bool = false) {
-        guard isCurrent(request.id) else { return }
-        if fromDisk {
-            if let wave = waveformGenerator.generateWaveform(for: request.entry.url, cacheKey: request.fileKey,
-                                                            isCancelled: { !self.isCurrent(request.id) }) {
-                attachWaveform(WaveformData(peaks: wave.peaks, duration: audio.playbackDuration), entry: request.entry,
-                               metadata: audio.metadata, requestID: request.id)
+    private static func canReuseSourcePCM(_ audio: StreamableStereoAudio, decision: TempoAdaptationDecision) -> Bool {
+        // Only an untransformed stereo decode has the same peaks as the file. The waveform is
+        // in source coordinates even when preview tempo or the output device's rate changes.
+        !decision.willStretch && audio.rolling == nil && audio.metadata.channelCount == 2
+            && audio.sampleRate == audio.metadata.sampleRate
+    }
+
+    private func enqueueFileOverview(for audio: StreamableStereoAudio, entry: FileEntry) {
+        waveformQueue.async { [weak self, weak audio] in
+            guard let self, let audio else { return }
+            if let wave = self.waveformGenerator.generateWaveform(for: entry.url, cacheKey: audio.cacheKey,
+                                                                   isCancelled: { !self.wantsWaveform(for: audio) }) {
+                self.attachWaveform(wave, to: audio)
             }
-        } else {
-            let wave = waveformGenerator.compute(from: audio, duration: audio.playbackDuration, cacheKey: request.fileKey)
-            attachWaveform(wave, entry: request.entry, metadata: audio.metadata, requestID: request.id)
         }
+    }
+
+    private func finishPCMOverview(for audio: StreamableStereoAudio) {
+        guard audio.isFullyLoaded, wantsWaveform(for: audio) else { return }
+        let cached = waveformGenerator.cachedWaveform(for: audio.cacheKey)
+        let wave = cached ?? waveformGenerator.compute(from: audio, duration: audio.playbackDuration)
+        if cached == nil { waveformGenerator.store(wave, for: audio.cacheKey) }
+        attachWaveform(wave, to: audio)
+    }
+
+    private static func wantsWaveform(for audio: StreamableStereoAudio, in s: borrowing SessionState) -> Bool {
+        // A warm seek can change the transport generation without changing the overview's owner.
+        guard s.activeMedia.audioStream === audio, let entry = s.currentEntry,
+              case .audio(_, _, nil) = s.currentContent else { return false }
+        let key = audio.cacheKey
+        return entry.path == key.path && entry.fileSize == key.fileSize && entry.modificationTime == key.mtime
+    }
+
+    private func wantsWaveform(for audio: StreamableStereoAudio) -> Bool {
+        state.withLock { Self.wantsWaveform(for: audio, in: $0) }
     }
 
     private func stretchKey(for request: AudioRequest, decision: TempoAdaptationDecision) -> StretchedCacheKey? {
@@ -1030,7 +1062,18 @@ public final class AudioPreviewEngine: @unchecked Sendable {
         }
     }
 
-    private func startMIDI(_ score: MIDIPreviewScore, entry: FileEntry, startNormalized: Double, requestID: UInt64) {
+    private func startMIDI(_ score: MIDIPreviewScore, entry: FileEntry, startNormalized: Double, requestID: UInt64,
+                           prepared: MIDIPlayer.PreparedStart? = nil) {
+        let offset = score.data.duration * startNormalized
+        if score.prefersAsyncSeek, offset > 0, offset < score.data.duration, prepared == nil {
+            decodeQueue.async { [weak self] in
+                guard let self, self.isCurrent(requestID),
+                      let ready = MIDIPlayer.prepareSeek(score, offset: offset, isCancelled: { !self.isCurrent(requestID) })
+                else { return }
+                self.startMIDI(score, entry: entry, startNormalized: startNormalized, requestID: requestID, prepared: ready)
+            }
+            return
+        }
         let vol = volume
         host.queue.async { [weak self] in
             guard let self, self.isCurrent(requestID) else { return }
@@ -1039,11 +1082,10 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                 return
             }
             guard self.isCurrent(requestID) else { return }
-            self.midiPlayer.prepareInstrument(for: score)
             let committed = self.state.withLock { s -> Bool in
                 guard s.currentRequestID == requestID else { return false }
                 let timing = MIDIPreviewTiming(data: score.data, config: s.currentTempoConfig)
-                self.midiPlayer.play(score, from: score.data.duration * startNormalized, rate: timing.rate, looping: s.isLooping)
+                self.midiPlayer.play(score, from: offset, rate: timing.rate, looping: s.isLooping, prepared: prepared)
                 s.activeMedia = .midi(score: score, instrumentPrepared: true)
                 s.pendingStart = false
                 return true
@@ -1068,10 +1110,11 @@ public final class AudioPreviewEngine: @unchecked Sendable {
         if committed { emitSnapshot() }
     }
 
-    private func attachWaveform(_ wave: WaveformData, entry: FileEntry, metadata: AudioMetadata, requestID: UInt64) {
+    private func attachWaveform(_ wave: WaveformData, to audio: StreamableStereoAudio) {
         let committed = state.withLock { s -> Bool in
-            guard s.currentRequestID == requestID else { return false }
-            s.currentContent = .audio(entry: entry, metadata: metadata, waveform: wave)
+            guard Self.wantsWaveform(for: audio, in: s), let entry = s.currentEntry else { return false }
+            s.currentContent = .audio(entry: entry, metadata: audio.metadata,
+                                      waveform: WaveformData(peaks: wave.peaks, duration: audio.playbackDuration))
             return true
         }
         if committed { emitSnapshot() }

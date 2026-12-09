@@ -4,7 +4,7 @@ import SQLite3
 import Testing
 @testable import GlintCore
 
-@Suite("Optimization correctness and migration")
+@Suite("Optimization correctness")
 struct OptimizationRegressionTests {
     private let fm = FileManager.default
 
@@ -24,7 +24,7 @@ struct OptimizationRegressionTests {
         }
     }
 
-    @Test func nfcMigrationIsTransactionalAndRetainsDerivedData() async throws {
+    @Test func normalizedProjectionPreservesPathBytesAndDerivedData() async throws {
         let temp = try fixture()
         defer { try? fm.removeItem(at: temp) }
         let url = temp.appendingPathComponent("index.sqlite")
@@ -42,15 +42,6 @@ struct OptimizationRegressionTests {
                                             modelVersion: FileMetadataRecord.currentEmbeddingModelVersion,
                                             dimensions: 512, vectorFloat16Data: halfVector([1] + Array(repeating: 0, count: 511)), status: .done)
         }
-        try sql(url, """
-        PRAGMA user_version = 5;
-        CREATE INDEX idx_files_parent_path ON files(parent_path);
-        UPDATE files SET search_text = '\(name)';
-        CREATE TRIGGER block_migration BEFORE UPDATE OF search_text ON files BEGIN SELECT RAISE(ABORT, 'fixture'); END;
-        """)
-        #expect(throws: SearchIndexError.self) { _ = try SQLiteSearchIndex(databaseURL: url) }
-        // It must try to migrate again after the failure. If the version had advanced, NFC would miss.
-        try sql(url, "DROP TRIGGER block_migration;")
         let index = try SQLiteSearchIndex(databaseURL: url)
         #expect(await index.schemaVersion() == SQLiteSearchIndex.currentSchemaVersion)
         let hits = try await index.search(query: SearchQuery("café ガードル パ"), activeLibraryIDs: [id])
@@ -216,7 +207,7 @@ struct OptimizationRegressionTests {
     @Test func dspDoesNotRelabelAFilenameGuess() async throws {
         let index = try SQLiteSearchIndex(inMemory: true)
         let path = "/Synthetic/ambient_127.wav"
-        let seed = FileMetadataRecord(path: path, fileSize: 8, mtime: 20, duration: 4, bpm: 127, bpmSource: .filename, bpmConfidence: 0.62)
+        let seed = FileMetadataRecord(path: path, fileSize: 8, mtime: 20, duration: 4, bpm: 127, bpmSource: .filename, bpmConfidence: 0.62, updatedAt: 40)
         let samples = (0..<176_400).map { i in Float(0.5 * sin(2 * .pi * 110 * Double(i) / 44_100)) }
         let result = MusicalAnalyzer.analyze(monoSamples: samples, sampleRate: 44_100, fileDuration: 4, existingMetadata: seed)
         #expect(result.bpm == nil && result.rootNote?.pitchClass == 9)
@@ -224,8 +215,9 @@ struct OptimizationRegressionTests {
         try await index.commitAudioAnalysis(embeddings: [], musical: [MusicalAnalysisCommitRecord(
             path: seed.path, bpm: result.bpm, bpmConfidence: result.bpmConfidence, musicalKey: result.musicalKey, keyConfidence: result.keyConfidence,
             rootNote: result.rootNote, rootNoteConfidence: result.rootNoteConfidence, bpmConflictNote: result.bpmConflictNote, status: result.status,
-            version: FileMetadataRecord.currentMusicalAnalysisVersion, updatedAt: 50, source: FileCacheKey(path: path, fileSize: 8, mtime: 20))])
+            updatedAt: 50, source: FileCacheKey(path: path, fileSize: 8, mtime: 20))])
         let retained = await index.metadata(forPath: seed.path)
+        #expect(retained?.musicalAnalysisStatus == .done && retained?.rootNote?.pitchClass == 9)
         #expect(retained?.bpm == 127 && retained?.bpmSource == .filename && retained?.bpmConfidence == 0.62)
     }
 

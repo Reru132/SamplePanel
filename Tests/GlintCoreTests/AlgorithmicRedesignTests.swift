@@ -157,7 +157,7 @@ struct AlgorithmicRedesignTests {
             path: entryA.path, fileSize: entryA.fileSize, mtime: entryA.modificationTime,
             duration: 2.5, bpm: 128, bpmSource: .analyzed, bpmConfidence: 0.91,
             musicalKey: MusicalKey(parsing: "Fm"), keySource: .analyzed, keyConfidence: 0.88,
-            musicalAnalysisStatus: .done, musicalAnalysisVersion: FileMetadataRecord.currentMusicalAnalysisVersion
+            musicalAnalysisStatus: .done
         )
         try await index.upsertMetadata([seededMeta])
 
@@ -229,16 +229,16 @@ struct AlgorithmicRedesignTests {
             path: "/lib/loop.wav", fileSize: 1000, mtime: 50.0, duration: 4.0,
             bpm: 124, bpmSource: .embedded, bpmConfidence: 1.0,
             musicalKey: MusicalKey(parsing: "Cm"), keySource: .embedded, keyConfidence: 1.0,
-            musicalAnalysisStatus: .pending, musicalAnalysisVersion: 0, updatedAt: 100.0
+            musicalAnalysisStatus: .pending, updatedAt: 100.0
         )
-        let flags = AnalysisAuthority.computeFlags(category: .audio, fileSize: 1000, mtime: 50.0, metadata: embedded, embedding: nil)
+        let flags = AnalysisAuthority.computeFlags(category: .audio, fileSize: 1000, mtime: 50.0, metadataStatus: embedded.musicalAnalysisStatus, embedding: nil)
         #expect(flags.metaOK == 1 && flags.featState == 0 && flags.musState == 0)
 
         let staleCommit = MusicalAnalysisCommitRecord(
             path: "/lib/loop.wav", bpm: 130, bpmConfidence: 0.9,
             musicalKey: MusicalKey(parsing: "Dm"), keyConfidence: 0.9,
             rootNote: nil, rootNoteConfidence: nil, bpmConflictNote: nil,
-            status: .done, version: FileMetadataRecord.currentMusicalAnalysisVersion, updatedAt: 101.0,
+            status: .done, updatedAt: 101.0,
             source: FileCacheKey(path: "/lib/loop.wav", fileSize: 999, mtime: 50.0)
         )
         #expect(AnalysisAuthority.mergeMusicalCommit(staleCommit, into: embedded) == nil)
@@ -248,7 +248,7 @@ struct AlgorithmicRedesignTests {
             musicalKey: MusicalKey(parsing: "Dm"), keyConfidence: 0.9,
             rootNote: RootNote(pitchClass: 0, octave: 2, midiNote: 36), rootNoteConfidence: 0.85,
             bpmConflictNote: "conflict",
-            status: .done, version: FileMetadataRecord.currentMusicalAnalysisVersion, updatedAt: 101.0,
+            status: .done, updatedAt: 101.0,
             source: FileCacheKey(path: "/lib/loop.wav", fileSize: 1000, mtime: 50.0)
         )
         let merged = try #require(AnalysisAuthority.mergeMusicalCommit(freshCommit, into: embedded))

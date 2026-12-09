@@ -121,7 +121,7 @@ struct MIDIPreviewTimingTests {
         timeline.begin(send: send)
         let finishedAtWrap = timeline.advance(to: 100.127, send: send)
         #expect(!finishedAtWrap)
-        #expect(events == [.noteOn(notes[2]), .noteOff(notes[2]), .cut(score.channels), .noteOn(notes[0])])
+        #expect(events == [.noteOn(notes[2]), .noteOff(notes[2]), .reset(score.channels), .noteOn(notes[0])])
         #expect(abs(timeline.position(at: 100.127) - 0.004) < 1e-12)
         #expect(timeline.nextDeadline == 100.25)
         timeline.looping = false
