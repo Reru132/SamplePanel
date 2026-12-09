@@ -154,6 +154,101 @@ struct MIDIPreviewTimingTests {
         #expect(events == [.noteOn(notes[1]), .noteOff(notes[1]), .noteOn(notes[2])])
     }
 
+    @Test("Program changes are emitted immediately before the first affected note")
+    func programChangesBeforeAffectedNotes() throws {
+        let data = try MIDIFileParser.parse(data: midiFile([
+            [0, 0xc0, 24,
+             0, 0x90, 60, 96, 0x83, 0x60, 0x80, 60, 0,
+             0, 0xc0, 40,
+             0, 0x90, 62, 96, 0x81, 0x70, 0x80, 62, 0,
+             0, 0xff, 0x2f, 0]
+        ]))
+        let notes = data.notes
+        let p24 = MIDIChannelProgram(channel: 0, program: 24)
+        let p40 = MIDIChannelProgram(channel: 0, program: 40)
+        checkSequence(data, timing: MIDIPreviewTiming(data: data, config: .init()),
+                      expected: [0, 0.5, 0.75], events: [
+                        [.programChange(p24), .noteOn(notes[0])],
+                        [.noteOff(notes[0]), .programChange(p40), .noteOn(notes[1])],
+                        [.noteOff(notes[1])]
+                      ])
+    }
+
+    @Test("Independent channels retain distinct simultaneous programs")
+    func multiChannelProgramsRemainIndependent() throws {
+        let data = try MIDIFileParser.parse(data: midiFile([
+            [0, 0xc0, 24,
+             0, 0xc1, 40,
+             0, 0x90, 60, 96,
+             0, 0x91, 64, 96,
+             0x81, 0x70, 0x80, 60, 0,
+             0, 0x81, 64, 0,
+             0, 0xff, 0x2f, 0]
+        ]))
+        let notes = data.notes
+        let score = MIDIPreviewScore(data: data)
+        #expect(score.notePrograms == [
+            MIDIChannelProgram(channel: 0, program: 24),
+            MIDIChannelProgram(channel: 1, program: 40)
+        ])
+        var events: [MIDIPlaybackEvent] = []
+        var timeline = MIDIPlaybackTimeline(score: score, rate: 1, looping: false, offset: 0, now: 0)
+        timeline.begin(send: { events.append($0) })
+        #expect(events == [
+            .programChange(MIDIChannelProgram(channel: 0, program: 24)), .noteOn(notes[0]),
+            .programChange(MIDIChannelProgram(channel: 1, program: 40)), .noteOn(notes[1])
+        ])
+    }
+
+    @Test("Seeking into a held note restores the program from that note's original attack")
+    func seekRestoresAttackProgram() throws {
+        let data = try MIDIFileParser.parse(data: midiFile([
+            [0, 0xc0, 24,
+             0, 0x90, 60, 96,
+             0x81, 0x70, 0xc0, 40,       // tick 240 (.25 s): change while the first note is held
+             0x81, 0x70, 0x90, 62, 96,   // tick 480 (.5 s): second note uses program 40
+             0x81, 0x70, 0x80, 60, 0,
+             0, 0x80, 62, 0,
+             0, 0xff, 0x2f, 0]
+        ]))
+        let notes = data.notes
+        let score = MIDIPreviewScore(data: data)
+        #expect(score.notePrograms == [
+            MIDIChannelProgram(channel: 0, program: 24),
+            MIDIChannelProgram(channel: 0, program: 40)
+        ])
+        var events: [MIDIPlaybackEvent] = []
+        var timeline = MIDIPlaybackTimeline(score: score, rate: 1, looping: false, offset: 0.3, now: 0)
+        timeline.begin(send: { events.append($0) })
+        #expect(events == [.programChange(MIDIChannelProgram(channel: 0, program: 24)), .noteOn(notes[0])])
+    }
+
+    @Test("Loop wrap restores the initial default program before retriggering beat zero")
+    func loopRestoresInitialProgram() throws {
+        let data = try MIDIFileParser.parse(data: midiFile([
+            [0, 0x90, 60, 96, 0x81, 0x70, 0x80, 60, 0,
+             0, 0xc0, 40,
+             0, 0x90, 62, 96, 0x81, 0x70, 0x80, 62, 0,
+             0, 0xff, 0x2f, 0]
+        ]))
+        let notes = data.notes
+        let score = MIDIPreviewScore(data: data)
+        var events: [MIDIPlaybackEvent] = []
+        let send: (MIDIPlaybackEvent) -> Void = { events.append($0) }
+        var timeline = MIDIPlaybackTimeline(score: score, rate: 1, looping: true, offset: 0, now: 0)
+        timeline.begin(send: send)
+        #expect(events == [.noteOn(notes[0])])
+        events.removeAll()
+        let reachedFirstChange = timeline.advance(to: 0.25, send: send)
+        #expect(!reachedFirstChange)
+        #expect(events == [.noteOff(notes[0]), .programChange(MIDIChannelProgram(channel: 0, program: 40)), .noteOn(notes[1])])
+        events.removeAll()
+        let finishedAtWrap = timeline.advance(to: 0.5, send: send)
+        #expect(!finishedAtWrap)
+        #expect(events == [.noteOff(notes[1]), .cut(score.channels),
+                           .programChange(MIDIChannelProgram(channel: 0)), .noteOn(notes[0])])
+    }
+
     @Test("Latest request owns the sampler; pending BPM/seek changes and Stop cannot publish a stale voice")
     func engineIntegration() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

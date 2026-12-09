@@ -1,18 +1,14 @@
 import Foundation
 import AVFAudio
+import AudioToolbox
 
-/// Drives the native DLS samplers at event deadlines. All transport mutations and sampler messages
-/// are serialized by a control-side lock, never taken by the Core Audio render callback.
+/// Drives Apple's multi-timbral DLS synth at event deadlines. All transport mutations and synth
+/// messages are serialized by a control-side lock, never taken by the Core Audio render callback.
 final class MIDIPlayer: @unchecked Sendable {
-    static let systemSoundBankURL = URL(fileURLWithPath: "/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls")
-
     private let lock = NSLock()
     private let schedulerQueue = DispatchQueue(label: "com.glint.midi.scheduler", qos: .userInteractive)
-    private var samplerPair: (melodic: AVAudioUnitSampler, percussion: AVAudioUnitSampler)?
+    private var synth: AVAudioUnitMIDIInstrument?
     private var volumeValue: Float = 0.85
-    // Sound bank setup belongs to AudioPreviewEngine's engine queue, outside either transport lock.
-    private var percussionPrepared = false
-    private var melodicProgram: UInt8?
 
     private var timer: DispatchSourceTimer?
     private var generation: UInt64 = 0
@@ -21,7 +17,7 @@ final class MIDIPlayer: @unchecked Sendable {
     private var audibleChannels: UInt16 = 0
     var onPlaybackFinished: (@Sendable () -> Void)?
 
-    var hasAllocatedSamplers: Bool { lock.withLock { samplerPair != nil } }
+    var hasAllocatedSynth: Bool { lock.withLock { synth != nil } }
     var isPlaying: Bool { lock.withLock { timeline != nil } }
 
     var volume: Float {
@@ -29,38 +25,26 @@ final class MIDIPlayer: @unchecked Sendable {
         set {
             lock.withLock {
                 volumeValue = min(max(newValue, 0), 1)
-                samplerPair?.melodic.volume = volumeValue
-                samplerPair?.percussion.volume = volumeValue
+                synth?.volume = volumeValue
             }
         }
     }
 
-    func ensureSamplers() -> (melodic: AVAudioUnitSampler, percussion: AVAudioUnitSampler) {
-        if let pair = lock.withLock({ samplerPair }) { return pair }
-        let pair = (melodic: AVAudioUnitSampler(), percussion: AVAudioUnitSampler())
+    func ensureSynth() -> AVAudioUnitMIDIInstrument {
+        if let existing = lock.withLock({ synth }) { return existing }
+        let description = AudioComponentDescription(
+            componentType: kAudioUnitType_MusicDevice,
+            componentSubType: kAudioUnitSubType_DLSSynth,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        let created = AVAudioUnitMIDIInstrument(audioComponentDescription: description)
         return lock.withLock {
-            pair.melodic.volume = volumeValue
-            pair.percussion.volume = volumeValue
-            samplerPair = pair
-            return pair
-        }
-    }
-
-    func prepareInstrument(for score: MIDIPreviewScore) {
-        let needsPercussion = (score.channels & (1 << 9)) != 0
-        let needsMelodic = melodicProgram != score.initialProgram
-        let loadPercussion = needsPercussion && !percussionPrepared
-        guard needsMelodic || loadPercussion else { return }
-        let (melodic, percussion) = ensureSamplers()
-        if needsMelodic {
-            try? melodic.loadSoundBankInstrument(at: Self.systemSoundBankURL, program: score.initialProgram,
-                                                bankMSB: UInt8(kAUSampler_DefaultMelodicBankMSB), bankLSB: 0)
-            melodicProgram = score.initialProgram
-        }
-        if loadPercussion {
-            try? percussion.loadSoundBankInstrument(at: Self.systemSoundBankURL, program: 0,
-                                                    bankMSB: UInt8(kAUSampler_DefaultPercussionBankMSB), bankLSB: 0)
-            percussionPrepared = true
+            if let existing = synth { return existing }
+            created.volume = volumeValue
+            synth = created
+            return created
         }
     }
 
@@ -80,6 +64,11 @@ final class MIDIPlayer: @unchecked Sendable {
                 return
             }
             audibleChannels = score.channels
+            if let synth {
+                for channel: UInt8 in 0..<16 where score.channels & (1 << channel) != 0 {
+                    synth.sendProgramChange(0, bankMSB: 0, bankLSB: 0, onChannel: channel)
+                }
+            }
             timeline = MIDIPlaybackTimeline(score: score, rate: rate, looping: looping, offset: offset, now: Self.now)
             timeline?.begin(send: send)
             let token = generation
@@ -166,15 +155,17 @@ final class MIDIPlayer: @unchecked Sendable {
     private static var now: TimeInterval { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
 
     private func send(_ event: MIDIPlaybackEvent) {
-        guard let pair = samplerPair else { return }
+        guard let synth else { return }
         switch event {
+        case .programChange(let program):
+            synth.sendProgramChange(program.program, bankMSB: program.bankMSB, bankLSB: program.bankLSB, onChannel: program.channel)
         case .noteOn(let note):
-            (note.isPercussion ? pair.percussion : pair.melodic).startNote(note.pitch, withVelocity: note.velocity, onChannel: note.channel)
+            synth.startNote(note.pitch, withVelocity: note.velocity, onChannel: note.channel)
         case .noteOff(let note):
-            (note.isPercussion ? pair.percussion : pair.melodic).stopNote(note.pitch, onChannel: note.channel)
+            synth.stopNote(note.pitch, onChannel: note.channel)
         case .cut(let channels):
             for channel: UInt8 in 0..<16 where channels & (1 << channel) != 0 {
-                (channel == 9 ? pair.percussion : pair.melodic).sendController(120, withValue: 0, onChannel: channel)
+                synth.sendController(120, withValue: 0, onChannel: channel)
             }
         }
     }

@@ -83,7 +83,7 @@ private final class AudioOutputHost: @unchecked Sendable {
     private let midiReadyFlag = Atomic<Bool>(false)
 
     private var configured = false
-    private var midiSamplersAttached = false
+    private var midiSynthAttached = false
     private var sourceNode: AVAudioSourceNode?
     private var idlePauseWorkItem: DispatchWorkItem?
     private var idleStopWorkItem: DispatchWorkItem?
@@ -157,14 +157,12 @@ private final class AudioOutputHost: @unchecked Sendable {
             configured = true
         }
 
-        if needsMIDI && !midiSamplersAttached {
-            let (melodic, percussion) = midiPlayer.ensureSamplers()
-            if melodic.engine !== engine { engine.attach(melodic) }
-            if percussion.engine !== engine { engine.attach(percussion) }
-            _ = try? engine.connectNode(melodic, to: engine.mainMixerNode, format: nil)
-            _ = try? engine.connectNode(percussion, to: engine.mainMixerNode, format: nil)
+        if needsMIDI && !midiSynthAttached {
+            let synth = midiPlayer.ensureSynth()
+            if synth.engine !== engine { engine.attach(synth) }
+            _ = try? engine.connectNode(synth, to: engine.mainMixerNode, format: nil)
             midiPlayer.volume = volume
-            midiSamplersAttached = true
+            midiSynthAttached = true
         }
 
         if !engine.isRunning {
@@ -173,7 +171,7 @@ private final class AudioOutputHost: @unchecked Sendable {
         }
         let running = engine.isRunning
         runningFlag.store(running, ordering: .releasing)
-        midiReadyFlag.store(running && midiSamplersAttached, ordering: .releasing)
+        midiReadyFlag.store(running && midiSynthAttached, ordering: .releasing)
         return running
     }
 
@@ -267,7 +265,7 @@ private final class AudioOutputHost: @unchecked Sendable {
                 self.sourceNode = nil
             }
             self.configured = false
-            self.midiSamplersAttached = false
+            self.midiSynthAttached = false
             self.runningFlag.store(false, ordering: .releasing)
             self.midiReadyFlag.store(false, ordering: .releasing)
             self.onConfigurationReset?()
@@ -1039,7 +1037,6 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                 return
             }
             guard self.isCurrent(requestID) else { return }
-            self.midiPlayer.prepareInstrument(for: score)
             let committed = self.state.withLock { s -> Bool in
                 guard s.currentRequestID == requestID else { return false }
                 let timing = MIDIPreviewTiming(data: score.data, config: s.currentTempoConfig)

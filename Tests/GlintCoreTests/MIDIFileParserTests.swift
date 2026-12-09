@@ -75,6 +75,27 @@ struct MIDIFileParserTests {
         #expect(abs(parsed.duration - 1.5) < 0.01)
     }
 
+    @Test("Bank-select state travels with each program change across the timeline")
+    func parsesBankSelectsWithProgramChanges() throws {
+        let track: [UInt8] = [
+            0x00, 0xB0, 0, 3,       // ch0 bank MSB 3
+            0x00, 0xB0, 32, 7,      // ch0 bank LSB 7
+            0x00, 0xC0, 24,         // program 24 at tick 0, after both bank selects
+            0x00, 0x90, 60, 96,
+            0x83, 0x60, 0x80, 60, 0,
+            0x00, 0xB0, 0, 1,       // bank MSB changes before the next program
+            0x00, 0xC0, 40,         // program 40 at tick 480; LSB persists
+            0x00, 0x90, 62, 96,
+            0x81, 0x70, 0x80, 62, 0,
+            0x00, 0xFF, 0x2F, 0x00
+        ]
+        let parsed = try MIDIFileParser.parse(data: buildMIDIFile(tracks: [track]))
+        #expect(parsed.programChanges == [
+            MIDIProgramEvent(time: 0, channel: 0, program: 24, bankMSB: 3, bankLSB: 7),
+            MIDIProgramEvent(time: 0.5, channel: 0, program: 40, bankMSB: 1, bankLSB: 7)
+        ])
+    }
+
     @Test("Corrupted and empty MIDI files fail gracefully with typed errors")
     func handlesCorruptedMIDI() {
         #expect(throws: MIDIParseError.emptyOrTooShort) {

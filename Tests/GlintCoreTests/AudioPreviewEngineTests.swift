@@ -248,14 +248,14 @@ struct AudioPreviewEngineTests {
         #expect(avgRenderUs < 500.0)
     }
 
-    @Test("AudioVoiceRenderer stays non-blocking and artifact-free under concurrent streaming & voice-swap stress, and MIDIPlayer allocates samplers lazily")
-    func rendererRealTimeStressAndLazyMIDISamplers() async {
-        // 1. MIDIPlayer lazy sampler verification (zero AU allocation at launch or idle WAV stop)
+    @Test("AudioVoiceRenderer stays non-blocking and artifact-free under concurrent streaming & voice-swap stress, and MIDIPlayer allocates synth lazily")
+    func rendererRealTimeStressAndLazyMIDISynth() async {
+        // 1. MIDIPlayer lazy synth verification (zero synth allocation at launch or idle WAV stop)
         let midiPlayer = MIDIPlayer()
-        #expect(midiPlayer.hasAllocatedSamplers == false)
+        #expect(midiPlayer.hasAllocatedSynth == false)
         midiPlayer.volume = 0.7
         midiPlayer.stop()
-        #expect(midiPlayer.hasAllocatedSamplers == false)
+        #expect(midiPlayer.hasAllocatedSynth == false)
 
         // 2. Concurrent RT render + background appendChunk + rapid trigger/stop stress
         let renderer = AudioVoiceRenderer(sampleRate: 48000)

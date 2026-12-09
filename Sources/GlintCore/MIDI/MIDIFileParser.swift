@@ -27,11 +27,15 @@ public struct MIDIProgramEvent: Equatable, Sendable {
     public let time: TimeInterval
     public let channel: UInt8
     public let program: UInt8
+    public let bankMSB: UInt8
+    public let bankLSB: UInt8
 
-    public init(time: TimeInterval, channel: UInt8, program: UInt8) {
+    public init(time: TimeInterval, channel: UInt8, program: UInt8, bankMSB: UInt8 = 0, bankLSB: UInt8 = 0) {
         self.time = time
         self.channel = channel
         self.program = program
+        self.bankMSB = bankMSB
+        self.bankLSB = bankLSB
     }
 }
 
@@ -101,7 +105,8 @@ public enum MIDIParseError: Error, LocalizedError, Equatable {
 /// Compile-time event sink eliminating runtime `collectEvents` branches and dead array allocations in `parseMetadata`.
 private protocol MIDITrackSink {
     mutating func appendNote(startTick: UInt64, endTick: UInt64, pitch: UInt8, velocity: UInt8, channel: UInt8)
-    mutating func appendProgram(tick: UInt64, channel: UInt8, program: UInt8)
+    mutating func appendProgram(tick: UInt64, channel: UInt8, program: UInt8, order: Int)
+    mutating func appendBankSelect(tick: UInt64, channel: UInt8, controller: UInt8, value: UInt8, order: Int)
 }
 
 /// Pure Swift Standard MIDI File (SMF Format 0 & 1) parser with full tempo map conversion.
@@ -128,11 +133,23 @@ public enum MIDIFileParser {
         let tick: UInt64
         let channel: UInt8
         let program: UInt8
+        let order: Int
+        var bankMSB: UInt8
+        var bankLSB: UInt8
+    }
+
+    private struct RawBankSelect {
+        let tick: UInt64
+        let channel: UInt8
+        let controller: UInt8
+        let value: UInt8
+        let order: Int
     }
 
     private struct FullTrackSink: MIDITrackSink {
         var rawNotes: [RawNote] = []
         var rawPrograms: [RawProgram] = []
+        var rawBankSelects: [RawBankSelect] = []
 
         @inline(__always)
         mutating func appendNote(startTick: UInt64, endTick: UInt64, pitch: UInt8, velocity: UInt8, channel: UInt8) {
@@ -140,8 +157,13 @@ public enum MIDIFileParser {
         }
 
         @inline(__always)
-        mutating func appendProgram(tick: UInt64, channel: UInt8, program: UInt8) {
-            rawPrograms.append(RawProgram(tick: tick, channel: channel, program: program))
+        mutating func appendProgram(tick: UInt64, channel: UInt8, program: UInt8, order: Int) {
+            rawPrograms.append(RawProgram(tick: tick, channel: channel, program: program, order: order, bankMSB: 0, bankLSB: 0))
+        }
+
+        @inline(__always)
+        mutating func appendBankSelect(tick: UInt64, channel: UInt8, controller: UInt8, value: UInt8, order: Int) {
+            rawBankSelects.append(RawBankSelect(tick: tick, channel: channel, controller: controller, value: value, order: order))
         }
     }
 
@@ -149,7 +171,9 @@ public enum MIDIFileParser {
         @inline(__always)
         mutating func appendNote(startTick: UInt64, endTick: UInt64, pitch: UInt8, velocity: UInt8, channel: UInt8) {}
         @inline(__always)
-        mutating func appendProgram(tick: UInt64, channel: UInt8, program: UInt8) {}
+        mutating func appendProgram(tick: UInt64, channel: UInt8, program: UInt8, order: Int) {}
+        @inline(__always)
+        mutating func appendBankSelect(tick: UInt64, channel: UInt8, controller: UInt8, value: UInt8, order: Int) {}
     }
 
     /// Inline first active note per (channel, pitch) avoids per-note heap Array allocation for the 99.9% non-overlapping case.
@@ -271,6 +295,13 @@ public enum MIDIFileParser {
         var maxNoteEndTick: UInt64 = 0
         var noteCount = 0
         var parsedTracks = 0
+        var eventOrder = 0
+
+        @inline(__always)
+        mutating func nextEventOrder() -> Int {
+            defer { eventOrder += 1 }
+            return eventOrder
+        }
 
         @inline(__always)
         mutating func recordNote(startTick: UInt64, endTick: UInt64, pitch: UInt8, velocity: UInt8, channel: UInt8) {
@@ -300,6 +331,53 @@ public enum MIDIFileParser {
         return scan
     }
 
+    private static func annotatePrograms(_ programs: [RawProgram], bankSelects: [RawBankSelect]) -> [RawProgram] {
+        guard !bankSelects.isEmpty else {
+            return programs.sorted { $0.tick != $1.tick ? $0.tick < $1.tick : $0.order < $1.order }
+        }
+        enum Event {
+            case program(index: Int, tick: UInt64, order: Int)
+            case bank(RawBankSelect)
+
+            var tick: UInt64 {
+                switch self {
+                case .program(_, let tick, _): return tick
+                case .bank(let bank): return bank.tick
+                }
+            }
+            var order: Int {
+                switch self {
+                case .program(_, _, let order): return order
+                case .bank(let bank): return bank.order
+                }
+            }
+        }
+
+        var annotated = programs
+        var events: [Event] = []
+        events.reserveCapacity(programs.count + bankSelects.count)
+        for (index, program) in programs.enumerated() {
+            events.append(.program(index: index, tick: program.tick, order: program.order))
+        }
+        for bank in bankSelects { events.append(.bank(bank)) }
+        events.sort { $0.tick != $1.tick ? $0.tick < $1.tick : $0.order < $1.order }
+
+        var msb = [UInt8](repeating: 0, count: 16)
+        var lsb = [UInt8](repeating: 0, count: 16)
+        for event in events {
+            switch event {
+            case .bank(let bank):
+                let channel = Int(bank.channel)
+                if bank.controller == 0 { msb[channel] = bank.value } else { lsb[channel] = bank.value }
+            case .program(let index, _, _):
+                let channel = Int(annotated[index].channel)
+                annotated[index].bankMSB = msb[channel]
+                annotated[index].bankLSB = lsb[channel]
+            }
+        }
+        return annotated.sorted { $0.tick != $1.tick ? $0.tick < $1.tick : $0.order < $1.order }
+    }
+
     private static func parseFull(bytes: UnsafeBufferPointer<UInt8>) throws -> MIDIFileData {
         let scan = try scanTracks(bytes: bytes, sink: FullTrackSink())
         let tempoMap = TempoMap(rawChanges: scan.tempoChanges, ppqn: scan.header.ppqn)
@@ -318,9 +396,9 @@ public enum MIDIFileParser {
         }
         notes.sort { $0.startTime != $1.startTime ? $0.startTime < $1.startTime : $0.pitch < $1.pitch }
 
-        let programs = scan.sink.rawPrograms
-            .map { MIDIProgramEvent(time: tempoMap.tickToSeconds($0.tick), channel: $0.channel, program: $0.program) }
-            .sorted { $0.time < $1.time }
+        let programs = annotatePrograms(scan.sink.rawPrograms, bankSelects: scan.sink.rawBankSelects)
+            .map { MIDIProgramEvent(time: tempoMap.tickToSeconds($0.tick), channel: $0.channel, program: $0.program,
+                                    bankMSB: $0.bankMSB, bankLSB: $0.bankLSB) }
 
         let totalDuration = tempoMap.tickToSeconds(max(scan.maxNoteEndTick, scan.maxTick))
         if notes.isEmpty { minP = 48; maxP = 72 }
@@ -442,14 +520,24 @@ public enum MIDIFileParser {
                             activeNotes[key] = ActiveNoteSlot(startTick: currentTick, velocity: vel)
                         }
                     }
-                case 0xA0, 0xB0, 0xE0:
+                case 0xA0, 0xE0:
                     guard idx + 2 <= end else { idx = end; break }
                     idx += 2
+                case 0xB0:
+                    guard idx + 2 <= end else { idx = end; break }
+                    let controller = bytes[idx] & 0x7F
+                    let value = bytes[idx + 1] & 0x7F
+                    idx += 2
+                    if controller == 0 || controller == 32 {
+                        scan.sink.appendBankSelect(tick: currentTick, channel: channel, controller: controller,
+                                                   value: value, order: scan.nextEventOrder())
+                    }
                 case 0xC0:
                     guard idx + 1 <= end else { idx = end; break }
                     let program = bytes[idx] & 0x7F
                     idx += 1
-                    scan.sink.appendProgram(tick: currentTick, channel: channel, program: program)
+                    scan.sink.appendProgram(tick: currentTick, channel: channel, program: program,
+                                            order: scan.nextEventOrder())
                 case 0xD0:
                     guard idx + 1 <= end else { idx = end; break }
                     idx += 1

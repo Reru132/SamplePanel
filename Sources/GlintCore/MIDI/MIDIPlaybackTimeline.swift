@@ -20,29 +20,62 @@ struct MIDIPreviewTiming {
     }
 }
 
-/// Cached with the parsed file. Merge the sorted starts and ends without a per-voice timer, sort,
-/// or second copy of the notes when seeking or changing BPM.
+struct MIDIChannelProgram: Equatable, Hashable, Sendable {
+    let channel: UInt8
+    let program: UInt8
+    let bankMSB: UInt8
+    let bankLSB: UInt8
+
+    init(channel: UInt8, program: UInt8 = 0, bankMSB: UInt8 = 0, bankLSB: UInt8 = 0) {
+        self.channel = channel
+        self.program = program
+        self.bankMSB = bankMSB
+        self.bankLSB = bankLSB
+    }
+
+    init(event: MIDIProgramEvent) {
+        self.init(channel: event.channel, program: event.program, bankMSB: event.bankMSB, bankLSB: event.bankLSB)
+    }
+}
+
+/// Cached with the parsed file. Merges sorted note starts and ends without a per-voice timer or
+/// resorting when seeking/changing BPM. `notePrograms` resolves the audible instrument at each attack.
 struct MIDIPreviewScore: Sendable {
     let data: MIDIFileData
     let endOrder: [Int]
     let channels: UInt16
-    let initialProgram: UInt8
+    let notePrograms: [MIDIChannelProgram]
 
     init(data: MIDIFileData) {
         self.data = data
         let notes = data.notes
         endOrder = notes.indices.sorted { notes[$0].endTime < notes[$1].endTime }
         channels = notes.reduce(into: 0) { $0 |= UInt16(1) << $1.channel }
-        initialProgram = data.programChanges.first(where: { $0.channel != 9 })?.program ?? 0
+
+        var latest = [MIDIChannelProgram?](repeating: nil, count: 16)
+        var programs: [MIDIChannelProgram] = []
+        programs.reserveCapacity(notes.count)
+        var programIndex = 0
+        let changes = data.programChanges
+        for note in notes {
+            while programIndex < changes.count && changes[programIndex].time <= note.startTime {
+                let change = changes[programIndex]
+                latest[Int(change.channel)] = MIDIChannelProgram(event: change)
+                programIndex += 1
+            }
+            programs.append(latest[Int(note.channel)] ?? MIDIChannelProgram(channel: note.channel))
+        }
+        notePrograms = programs
     }
 
     var cacheCost: Int {
-        256 + data.notes.count * (MemoryLayout<MIDINoteEvent>.stride + MemoryLayout<Int>.stride)
+        256 + data.notes.count * (MemoryLayout<MIDINoteEvent>.stride + MemoryLayout<Int>.stride + MemoryLayout<MIDIChannelProgram>.stride)
             + data.programChanges.count * MemoryLayout<MIDIProgramEvent>.stride
     }
 }
 
 enum MIDIPlaybackEvent: Equatable {
+    case programChange(MIDIChannelProgram)
     case noteOn(MIDINoteEvent)
     case noteOff(MIDINoteEvent)
     case cut(UInt16)
@@ -59,6 +92,7 @@ struct MIDIPlaybackTimeline {
     private var nextOn = 0
     private var nextOff = 0
     private var held: [UInt16: Int] = [:]
+    private var sentPrograms = [MIDIChannelProgram?](repeating: nil, count: 16)
 
     private var duration: TimeInterval { score.data.duration }
     private var nextStart: TimeInterval {
@@ -74,6 +108,10 @@ struct MIDIPlaybackTimeline {
         self.looping = looping
         anchorHost = now
         anchorSource = looping && offset >= score.data.duration ? 0 : offset
+        // MIDIPlayer resets audible channels to GM defaults before construction; mirror that state here.
+        for channel: UInt8 in 0..<16 where score.channels & (1 << channel) != 0 {
+            sentPrograms[Int(channel)] = MIDIChannelProgram(channel: channel)
+        }
     }
 
     /// Start, or chase notes intersecting the seek point. [start, end) avoids replaying a note
@@ -140,7 +178,10 @@ struct MIDIPlaybackTimeline {
         for i in (0..<nextOn).reversed() where notes[i].endTime > source {
             let note = notes[i]
             let key = Self.voiceKey(note)
-            if held[key] == nil { send(.noteOn(note)) }
+            if held[key] == nil {
+                emitProgramIfNeeded(for: i, send: send)
+                send(.noteOn(note))
+            }
             held[key, default: 0] += 1
         }
     }
@@ -163,18 +204,28 @@ struct MIDIPlaybackTimeline {
                     }
                 }
             } else {
-                let note = score.data.notes[nextOn]
+                let index = nextOn
                 nextOn += 1
-                noteOn(note, send: send)
+                noteOn(index: index, send: send)
             }
         }
     }
 
-    private mutating func noteOn(_ note: MIDINoteEvent, send: (MIDIPlaybackEvent) -> Void) {
+    private mutating func noteOn(index: Int, send: (MIDIPlaybackEvent) -> Void) {
+        let note = score.data.notes[index]
         // DLS retriggers an already sounding channel/pitch rather than giving it an independently
         // addressable voice. Keep each attack, but don't release it until the last overlapping gate ends.
+        emitProgramIfNeeded(for: index, send: send)
         held[Self.voiceKey(note), default: 0] += 1
         send(.noteOn(note))
+    }
+
+    private mutating func emitProgramIfNeeded(for noteIndex: Int, send: (MIDIPlaybackEvent) -> Void) {
+        let desired = score.notePrograms[noteIndex]
+        let channel = Int(desired.channel)
+        guard sentPrograms[channel] != desired else { return }
+        sentPrograms[channel] = desired
+        send(.programChange(desired))
     }
 
     private static func voiceKey(_ note: MIDINoteEvent) -> UInt16 {
