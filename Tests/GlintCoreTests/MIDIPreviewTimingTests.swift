@@ -157,15 +157,17 @@ struct MIDIPreviewTimingTests {
     @Test("Program changes are emitted immediately before the first affected note")
     func programChangesBeforeAffectedNotes() throws {
         let data = try MIDIFileParser.parse(data: midiFile([
-            [0, 0xc0, 24,
+            [0, 0xb0, 0, 8,
+             0, 0xb0, 32, 2,
+             0, 0xc0, 24,
              0, 0x90, 60, 96, 0x83, 0x60, 0x80, 60, 0,
              0, 0xc0, 40,
              0, 0x90, 62, 96, 0x81, 0x70, 0x80, 62, 0,
              0, 0xff, 0x2f, 0]
         ]))
         let notes = data.notes
-        let p24 = MIDIChannelProgram(channel: 0, program: 24)
-        let p40 = MIDIChannelProgram(channel: 0, program: 40)
+        let p24 = MIDIChannelProgram(channel: 0, program: 24, bankMSB: 8, bankLSB: 2)
+        let p40 = MIDIChannelProgram(channel: 0, program: 40, bankMSB: 8, bankLSB: 2)
         checkSequence(data, timing: MIDIPreviewTiming(data: data, config: .init()),
                       expected: [0, 0.5, 0.75], events: [
                         [.programChange(p24), .noteOn(notes[0])],
