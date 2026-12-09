@@ -50,15 +50,21 @@ public struct ExtractedAudioEmbedding: Sendable {
 /// - `windowDuration = 0.5s`, `overlapFactor = 0.5`: prevents short one-shots (0.08–0.5s kicks/snares/hats)
 ///   from being dominated by zero-padding silence while retaining rich temporal context on loops/pads.
 /// - Files shorter than `0.55s` are trailing zero-padded so `AudioFeaturePrint` emits 1 clean window.
-/// - Files longer than `20s` sample up to 3 representative 6s excerpts (start/middle/late) for bounded latency.
-/// - Float16 quantization reduces SQLite/RAM footprint by 50% (1,024 B/file) with <0.0001 cosine error.
+/// - For embedding extraction, files longer than `20s` sample up to 3 representative 6s excerpts
+///   (start/middle/late) for bounded latency. Musical analysis keeps the continuous decoded span up to
+///   `fullAnalysisMaxDuration`; concatenating excerpts would invalidate circular loop analysis.
+/// - A compact 14-dim DSP descriptor block padded to 16 dims (pre-normalization weight 0.2) is appended to the
+///   512-dim AudioFeaturePrint block; cosine retrieval remains exact and unchanged.
+/// - Float16 quantization reduces SQLite/RAM footprint by 50% versus Float32 (1,056 B/file) with <0.0001 cosine error.
 public enum AudioFeatureExtractor {
     public static let windowDuration: TimeInterval = 0.5
     public static let overlapFactor: Double = 0.5
     public static let minPaddedDuration: TimeInterval = 0.55
-    public static let fullAnalysisMaxDuration: TimeInterval = 20.0
+    public static let fullAnalysisMaxDuration: TimeInterval = 90.0
     public static let longExcerptDuration: TimeInterval = 6.0
-    public static let expectedDimensions: Int = 512
+    public static let baseDimensions: Int = 512
+    public static let descriptorDimensions: Int = 16
+    public static let expectedDimensions: Int = baseDimensions + descriptorDimensions
 
     /// The batch owns its warm model and a reusable scratch PCM buffer so consecutive files
     /// avoid allocating/deallocating multi-megabyte `AVAudioPCMBuffer`s on every clip.
@@ -154,7 +160,7 @@ public enum AudioFeatureExtractor {
             }
 
             try Task.checkCancellation()
-            let dim = AudioFeatureExtractor.expectedDimensions
+            let dim = AudioFeatureExtractor.baseDimensions
             let pcmPtr = pcmBuffer.floatChannelData?[0]
 
             func runOnce(forceFresh: Bool) async throws -> (pooled: [Float], totalWeight: Float, windowCount: Int) {
@@ -212,7 +218,7 @@ public enum AudioFeatureExtractor {
         }
     }
 
-    /// Extracts an L2-normalized 512-dim acoustic feature embedding from `url`.
+    /// Extracts an L2-normalized 528-dim hybrid acoustic/DSP embedding from `url`.
     public static func extractEmbedding(from url: URL, session: BatchSession? = nil) async throws -> ExtractedAudioEmbedding {
         try Task.checkCancellation()
         let loaded = try loadRepresentativeMonoPCMWithDuration(from: url)
@@ -236,8 +242,30 @@ public enum AudioFeatureExtractor {
             throw FeatureExtractionError.emptyAudio
         }
 
-        let activeRange = activeSampleRange(rawSamples, sampleRate: sampleRate)
-        let trimStart = activeRange.lowerBound
+        // DSP musical analysis needs the continuous decoded span, but the embedding representation
+        // remains bounded to the same three 6 s excerpts used before full-span decoding.
+        let embeddingSamples: [Float]
+        let fullFrames = rawSamples.count
+        let fullSeconds = Double(fullFrames) / sampleRate
+        if fullSeconds > 20.0, fullFrames > Int(sampleRate * longExcerptDuration) {
+            let excerptFrames = Int(sampleRate * longExcerptDuration)
+            let offsets = [
+                min(fullFrames - 1, Int(sampleRate * 1.0)),
+                Int(Double(fullFrames) * 0.38),
+                Int(Double(fullFrames) * 0.70)
+            ]
+            var parts: [Float] = []
+            parts.reserveCapacity(3 * excerptFrames)
+            for start in offsets {
+                let take = min(excerptFrames, fullFrames - start)
+                if take > 0 { parts.append(contentsOf: rawSamples[start..<(start + take)]) }
+            }
+            embeddingSamples = parts
+        } else {
+            embeddingSamples = rawSamples
+        }
+
+        let activeRange = activeSampleRange(embeddingSamples, sampleRate: sampleRate)
         let activeCount = activeRange.count
         let minFrames = Int(ceil(sampleRate * minPaddedDuration))
         let targetFrames = max(activeCount, minFrames)
@@ -261,8 +289,8 @@ public enum AudioFeatureExtractor {
 
         pcmBuffer.frameLength = AVAudioFrameCount(targetFrames)
         // Zero-copy trim + peak normalization (-1 dBFS) directly into the AVAudioPCMBuffer.
-        rawSamples.withUnsafeBufferPointer { srcBuf in
-            guard let srcBase = srcBuf.baseAddress?.advanced(by: trimStart) else { return }
+        embeddingSamples.withUnsafeBufferPointer { srcBuf in
+            guard let srcBase = srcBuf.baseAddress?.advanced(by: activeRange.lowerBound) else { return }
             var peak: Float = 0
             vDSP_maxmgv(srcBase, 1, &peak, vDSP_Length(activeCount))
             if peak > 0.005 && abs(peak - 0.89) >= 0.03 {
@@ -288,7 +316,7 @@ public enum AudioFeatureExtractor {
         guard extracted.windowCount > 0 else {
             throw FeatureExtractionError.noFeaturesProduced
         }
-        let dim = expectedDimensions
+        let dim = baseDimensions
         var pooled = extracted.pooled
         let totalWeight = extracted.totalWeight
 
@@ -306,21 +334,225 @@ public enum AudioFeatureExtractor {
         var invNorm = 1.0 / sqrt(sumSq)
         vDSP_vsmul(pooled, 1, &invNorm, &pooled, 1, vDSP_Length(dim))
 
+        // Append a tiny fixed-scale DSP descriptor block. The AudioFeaturePrint block remains
+        // unit-norm before concatenation. Weight 0.2 is applied before the final L2
+        // normalization (about 16.7% of final cosine weight); cosine retrieval is unchanged.
+        let descriptor = compactDSPDescriptor(mono: embeddingSamples, sampleRate: sampleRate)
+        var z = [Float](unsafeUninitializedCapacity: descriptorDimensions) { _, c in c = descriptorDimensions }
+        for i in 0..<dspDescriptorMean.count {
+            z[i] = max(-4.0, min(4.0, (descriptor[i] - dspDescriptorMean[i]) / dspDescriptorScale[i]))
+        }
+        var zNorm: Float = 0
+        vDSP_svesq(z, 1, &zNorm, vDSP_Length(descriptorDimensions))
+        if zNorm > 1e-12 {
+            var invZ = 1.0 / sqrt(zNorm)
+            vDSP_vsmul(z, 1, &invZ, &z, 1, vDSP_Length(descriptorDimensions))
+        }
+        var descriptorWeight: Float = dspDescriptorWeightSquareRoot
+        vDSP_vsmul(z, 1, &descriptorWeight, &z, 1, vDSP_Length(descriptorDimensions))
+        pooled.append(contentsOf: z)
+
+        var combinedSq: Float = 0
+        vDSP_svesq(pooled, 1, &combinedSq, vDSP_Length(expectedDimensions))
+        guard combinedSq.isFinite, combinedSq > 1e-12 else {
+            throw FeatureExtractionError.unusableFeatures
+        }
+        var invCombined = 1.0 / sqrt(combinedSq)
+        vDSP_vsmul(pooled, 1, &invCombined, &pooled, 1, vDSP_Length(expectedDimensions))
+
         let float16Data = encodeFloat16Vector(pooled)
         return ExtractedAudioEmbedding(
             vectorFloat32: pooled,
             vectorFloat16Data: float16Data,
-            dimensions: dim,
+            dimensions: expectedDimensions,
             windowCount: extracted.windowCount,
             modelVersion: FileMetadataRecord.currentEmbeddingModelVersion
         )
+    }
+
+    // MARK: - Compact DSP Similarity Descriptor
+
+    private static let dspDescriptorWeightSquareRoot: Float = 0.4472135955 // sqrt(0.2)
+
+    // Fixed robust scaling constants fitted once on unlabeled evaluation one-shots (CueHarbor +
+    // FSOSPS). They are data scaling constants, not a learned model; feature order is documented
+    // in `compactDSPDescriptor` below. A small floor prevents mono/stereo-specific constants from exploding.
+    private static let dspDescriptorMean: [Float] = [
+        -1.0335479, -4.4522882, -4.9683537, -2.3268664, 1.9818887,
+        0.42110047, 0.26113883, 0.062901899, 0.19669095, 0.21723478,
+        0.1984033, 0.16441992, 0.15720017, 0.18287829
+    ]
+    private static let dspDescriptorScale: [Float] = [
+        1.3105255, 2.2268999, 2.1276095, 1.140434, 0.79701293,
+        0.53326142, 0.27952024, 0.088240407, 0.31831238, 0.31542781,
+        0.30157465, 0.25560299, 0.27503777, 0.36882836
+    ]
+
+    /// Fourteen compact temporal/timbral descriptors that are cheap to compute from the same PCM:
+    /// log active duration/attack position/rise/decay, crest, spectral centroid, bandwidth,
+    /// flatness, five band-energy ratios, and centroid IQR. All temporal measurements are relative
+    /// to the active region so leading/trailing digital silence does not change the embedding.
+    /// These capture production-
+    /// relevant one-shot shape (kick vs snare decay, brightness, noise) that AudioFeaturePrint
+    /// embeddings tend to entangle or compress away.
+    private static func compactDSPDescriptor(mono samples: [Float], sampleRate: Double) -> [Float] {
+        let n = samples.count
+        guard n > 0, sampleRate > 0 else { return [Float](repeating: 0, count: descriptorDimensions) }
+        var peak: Float = 0
+        vDSP_maxmgv(samples, 1, &peak, vDSP_Length(n))
+        guard peak > 1e-9 else { return [Float](repeating: 0, count: descriptorDimensions) }
+        var invPeak = 1.0 / peak
+        var x = [Float](unsafeUninitializedCapacity: n) { _, c in c = n }
+        vDSP_vsmul(samples, 1, &invPeak, &x, 1, vDSP_Length(n))
+
+        let duration = Double(n) / sampleRate
+        let win = max(16, Int(0.010 * sampleRate))
+        let hop = max(8, Int(0.005 * sampleRate))
+        let rmsCount = n >= win ? 1 + (n - win) / hop : 1
+        var rms = [Float](repeating: 0, count: rmsCount)
+        x.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for i in 0..<rmsCount {
+                let start = min(n, i * hop)
+                let count = min(win, n - start)
+                if count > 0 { vDSP_rmsqv(base.advanced(by: start), 1, &rms[i], vDSP_Length(count)) }
+            }
+        }
+        guard let maxRMS = rms.max(), maxRMS > 1e-9 else { return [Float](repeating: 0, count: descriptorDimensions) }
+        let activeThreshold = maxRMS * 0.05
+        var firstActive = 0, lastActive = rmsCount - 1
+        while firstActive < rmsCount && rms[firstActive] <= activeThreshold { firstActive += 1 }
+        while lastActive > firstActive && rms[lastActive] <= activeThreshold { lastActive -= 1 }
+        let activeStart = Double(firstActive * hop) / sampleRate
+        let activeEnd = min(duration, Double(lastActive * hop + win) / sampleRate)
+        let attackIndex = rms.firstIndex(of: maxRMS) ?? 0
+        let attackPeakTime = Double(attackIndex * hop) / sampleRate
+        let attackTime = max(0.0, attackPeakTime - activeStart)
+        let peakRMS = maxRMS
+        var loIndex = attackIndex, hiIndex = attackIndex
+        for i in 0...attackIndex {
+            if rms[i] >= 0.1 * peakRMS { loIndex = i; break }
+        }
+        for i in 0...attackIndex {
+            if rms[i] >= 0.9 * peakRMS { hiIndex = i; break }
+        }
+        let rise = Double(max(0, hiIndex - loIndex) * hop) / sampleRate
+        var decay = max(0.0, activeEnd - attackPeakTime)
+        if attackIndex < rmsCount {
+            for i in attackIndex..<rmsCount where rms[i] < 0.2 * peakRMS {
+                decay = Double((i - attackIndex) * hop) / sampleRate
+                break
+            }
+        }
+        var meanRMS: Float = 0
+        let activeRMSCount = max(1, lastActive - firstActive + 1)
+        rms.withUnsafeBufferPointer { buf in
+            if let base = buf.baseAddress {
+                vDSP_meanv(base.advanced(by: firstActive), 1, &meanRMS, vDSP_Length(activeRMSCount))
+            }
+        }
+        let crest = log((maxRMS + 1e-9) / (meanRMS + 1e-9))
+
+        let fftSize = 1024
+        let specHop = 512
+        let analysisStartSample = min(n - 1, firstActive * hop)
+        let analysisEndSample = max(analysisStartSample + 1, min(n, Int((activeEnd * sampleRate).rounded(.up))))
+        let analysisN = analysisEndSample - analysisStartSample
+        let specCount = analysisN >= fftSize ? 1 + (analysisN - fftSize) / specHop : 1
+        guard var fft = RealMagnitudeFFT(log2n: 10) else {
+            return [Float](repeating: 0, count: descriptorDimensions)
+        }
+        let half = fft.half
+        let binHz = sampleRate / Double(fftSize)
+        var centroid = [Double]()
+        var bandwidth = [Double]()
+        var flatnessVals = [Double]()
+        var bands = [[Double]](repeating: [], count: 5)
+        centroid.reserveCapacity(specCount); bandwidth.reserveCapacity(specCount); flatnessVals.reserveCapacity(specCount)
+        for b in 0..<5 { bands[b].reserveCapacity(specCount) }
+
+        var frame = [Float](repeating: 0, count: fftSize)
+        x.withUnsafeBufferPointer { srcBuf in
+            frame.withUnsafeMutableBufferPointer { frameBuf in
+                guard let src = srcBuf.baseAddress, let dst = frameBuf.baseAddress else { return }
+                fft.withRunner { runner in
+                    for fi in 0..<specCount {
+                        let start = min(n, analysisStartSample + fi * specHop)
+                        let count = min(fftSize, n - start)
+                        if count > 0 { dst.update(from: src.advanced(by: start), count: count) }
+                        if count < fftSize { dst.advanced(by: count).initialize(repeating: 0, count: fftSize - count) }
+                        let mag = runner.computePowerSpectrum(of: dst)
+                        var power = 0.0, weighted = 0.0
+                        for b in 0..<half {
+                            let p = Double(mag[b])
+                            power += p
+                            weighted += p * Double(b) * binHz
+                        }
+                        guard power > 1e-12 else {
+                            centroid.append(0); bandwidth.append(0); flatnessVals.append(1)
+                            for bi in 0..<5 { bands[bi].append(0) }
+                            continue
+                        }
+                        let cent = weighted / power
+                        var varsum = 0.0, logsum = 0.0, linsum = 0.0, flatcount = 0
+                        var bandsums = [Double](repeating: 0, count: 5)
+                        for b in 0..<half {
+                            let hz = Double(b) * binHz
+                            let p = Double(mag[b])
+                            let d = hz - cent
+                            varsum += p * d * d
+                            if hz >= 80 && hz < 8000 {
+                                logsum += log(max(1e-12, p)); linsum += p; flatcount += 1
+                            }
+                            let bi = hz < 80 ? 0 : hz < 250 ? 1 : hz < 1000 ? 2 : hz < 4000 ? 3 : hz < min(12000, sampleRate / 2) ? 4 : -1
+                            if bi >= 0 { bandsums[bi] += p }
+                        }
+                        centroid.append(cent)
+                        bandwidth.append(sqrt(varsum / power))
+                        flatnessVals.append(flatcount > 0 && linsum > 1e-12 ? exp(logsum / Double(flatcount)) / (linsum / Double(flatcount)) : 0)
+                        for bi in 0..<5 { bands[bi].append(bandsums[bi] / power) }
+                    }
+                }
+            }
+        }
+
+        func median(_ values: [Double]) -> Double {
+            guard !values.isEmpty else { return 0 }
+            let sorted = values.sorted()
+            return sorted[sorted.count / 2]
+        }
+        func percentile(_ values: [Double], _ q: Double) -> Double {
+            guard !values.isEmpty else { return 0 }
+            let sorted = values.sorted()
+            let pos = min(Double(sorted.count - 1), max(0, q * Double(sorted.count - 1)))
+            let lo = Int(pos.rounded(.down)), hi = Int(pos.rounded(.up))
+            let f = pos - Double(lo)
+            return sorted[lo] * (1 - f) + sorted[hi] * f
+        }
+
+        let cmed = median(centroid)
+        return [
+            Float(log(max(0.01, activeEnd - activeStart))),
+            Float(log(max(0.001, attackTime))),
+            Float(log(max(0.001, rise))),
+            Float(log(max(0.005, decay))),
+            crest,
+            Float(cmed / 4000.0),
+            Float(median(bandwidth) / 4000.0),
+            Float(flatnessVals.reduce(0, +) / Double(max(1, flatnessVals.count))),
+            Float(median(bands[0])), Float(median(bands[1])), Float(median(bands[2])),
+            Float(median(bands[3])), Float(median(bands[4])),
+            Float((percentile(centroid, 0.75) - percentile(centroid, 0.25)) / 4000.0),
+            0, 0 // SIMD-aligned reserved dimensions; exact zeros do not affect cosine geometry.
+        ]
     }
 
     // MARK: - Representative Mono Loader
 
     /// Single-open loader returning representative mono PCM, sample rate, and full file duration so
     /// embeddings and DSP musical analysis share one decode pass with zero redundant disk I/O.
-    /// Caps long audio files (> 20s) to up to 3 representative 6s excerpts (18s max) to bound memory & CPU.
+    /// Keeps continuous audio up to `fullAnalysisMaxDuration`; longer files use up to 3 representative
+    /// 6s excerpts (18s max) to bound memory and CPU.
     public static func loadRepresentativeMonoPCMWithDuration(
         from url: URL
     ) throws -> (samples: [Float], sampleRate: Double, fileDuration: TimeInterval) {
@@ -339,7 +571,7 @@ public enum AudioFeatureExtractor {
         if totalSeconds <= fullAnalysisMaxDuration {
             slices = [(0, Int(totalFrames))]
         } else {
-            // Long file (> 20s): extract 3 evenly-distributed 6s excerpts (skipping very beginning silence/fade-in).
+            // Long file: extract 3 evenly-distributed 6s excerpts (skipping very beginning silence/fade-in).
             let excerptFrames = Int(sr * longExcerptDuration)
             let offsets: [AVAudioFramePosition] = [
                 min(totalFrames - 1, AVAudioFramePosition(sr * 1.0)),

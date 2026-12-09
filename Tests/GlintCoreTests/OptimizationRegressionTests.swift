@@ -40,7 +40,7 @@ struct OptimizationRegressionTests {
             try await index.recordDropUsage(entries: [entry], at: 90)
             try await index.upsertEmbedding(path: entry.path, fileSize: 7, mtime: 44,
                                             modelVersion: FileMetadataRecord.currentEmbeddingModelVersion,
-                                            dimensions: 512, vectorFloat16Data: halfVector([1] + Array(repeating: 0, count: 511)), status: .done)
+                                            dimensions: AudioFeatureExtractor.expectedDimensions, vectorFloat16Data: halfVector([1] + Array(repeating: 0, count: AudioFeatureExtractor.expectedDimensions - 1)), status: .done)
         }
         try sql(url, """
         PRAGMA user_version = 5;

@@ -572,8 +572,8 @@ public struct FileMetadataRecord: Hashable, @unchecked Sendable {
     static let bpmAnalysisVersion = 5
     public static let currentKeyAnalysisVersion = 4
     public static let currentMusicalAnalysisVersion = bpmAnalysisVersion
-    /// v3 = v2 plus active-region pooling; trailing digital silence no longer dilutes one-shot embeddings.
-    public static let currentEmbeddingModelVersion: Int = 3
+    /// v4 = v3 plus compact padding-invariant DSP descriptors fused with AudioFeaturePrint.
+    public static let currentEmbeddingModelVersion: Int = 4
 
     public struct Payload: Hashable, Sendable {
         public var path: String

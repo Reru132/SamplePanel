@@ -393,13 +393,13 @@ struct MetadataAndQueryTests {
         try await index.upsertMetadata([
             FileMetadataRecord(path: "/OldLib/Classic Kick.wav", fileSize: 12345, mtime: 500.0, duration: 0.4, bpm: 128, bpmSource: .analyzed, musicalKey: MusicalKey(parsing: "Am"), keySource: .analyzed, musicalAnalysisStatus: .done)
         ])
-        let dummyVec = AudioFeatureExtractor.encodeFloat16Vector([Float](repeating: 0.05, count: 512))
+        let dummyVec = AudioFeatureExtractor.encodeFloat16Vector([Float](repeating: 0.05, count: AudioFeatureExtractor.expectedDimensions))
         try await index.upsertEmbedding(
             path: "/OldLib/Classic Kick.wav",
             fileSize: 12345,
             mtime: 500.0,
             modelVersion: FileMetadataRecord.currentEmbeddingModelVersion,
-            dimensions: 512,
+            dimensions: AudioFeatureExtractor.expectedDimensions,
             vectorFloat16Data: dummyVec,
             status: .done
         )
