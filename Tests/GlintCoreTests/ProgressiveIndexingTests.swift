@@ -133,6 +133,23 @@ struct ProgressiveIndexingTests {
         #expect(await index.fileCount(libraryID: libraryID) == 2)
     }
 
+
+    @Test("Changed progressive rows are queued for analysis again")
+    func changedProgressiveRescanQueuesReanalysis() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libraryID = UUID()
+        let original = FileEntry(path: "/Lib/Kick.wav", displayParentPath: "Lib", libraryID: libraryID, libraryName: "Lib", fileSize: 1024, modificationTime: 100)
+        try await index.syncLibrary(libraryID: libraryID, entries: [original])
+        try await index.upsertMetadata([
+            FileMetadataRecord(path: original.path, fileSize: 1024, mtime: 100, duration: 0.25, bpm: 128, bpmSource: .analyzed, musicalAnalysisStatus: .done)
+        ])
+        #expect(await index.analysisProgressSummary(activeLibraryIDs: [libraryID]).metadataIndexedCount == 1)
+
+        let changed = FileEntry(path: original.path, displayParentPath: original.displayParentPath, libraryID: libraryID, libraryName: original.libraryName, fileSize: 2048, modificationTime: 200)
+        try await progressiveSync(index: index, libraryID: libraryID, entries: [changed], batchSize: 1)
+        #expect(await index.analysisProgressSummary(activeLibraryIDs: [libraryID]).metadataIndexedCount == 0)
+    }
+
     @Test("Concurrent progressive scans in one connection remain isolated by token")
     func concurrentProgressiveTokensAreIsolated() async throws {
         let index = try SQLiteSearchIndex(inMemory: true)
