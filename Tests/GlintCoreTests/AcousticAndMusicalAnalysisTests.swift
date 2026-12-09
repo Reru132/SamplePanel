@@ -1,7 +1,6 @@
 import Testing
 import Foundation
 import AVFAudio
-import SQLite3
 @testable import GlintCore
 
 @Suite("Acoustic Similarity, Musical BPM/Key Gates & Background Pipeline Tests")
@@ -540,8 +539,8 @@ struct AcousticAndMusicalAnalysisTests {
         #expect(mTagged?.musicalKey == MusicalKey(parsing: "F#m") && mTagged?.keySource == .filename)
     }
 
-    @Test("Stale embeddings are excluded, purged on reopen, and re-analyzed to unified current loudness-invariant spec")
-    func staleEmbeddingInvalidationAndUnifiedReanalysis() async throws {
+    @Test("On-demand and batch similarity share the current loudness-invariant embeddings")
+    func currentEmbeddingSimilarity() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glint_emb_unify_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -575,58 +574,28 @@ struct AcousticAndMusicalAnalysisTests {
             ))
         }
 
-        // 1. Seed stale legacy (modelVersion = 1) embeddings into a schema-v4 DB
-        let staleVec = AudioFeatureExtractor.encodeFloat16Vector([Float](repeating: 1.0 / sqrt(512.0), count: 512))
         do {
             let index = try SQLiteSearchIndex(databaseURL: dbURL)
             try await index.syncLibrary(libraryID: libID, entries: entries)
-            let staleWrites = entries.map { entry in
-                EmbeddingWriteRecord(
-                    path: entry.path,
-                    fileSize: entry.fileSize,
-                    mtime: entry.modificationTime,
-                    modelVersion: 1,
-                    dimensions: 512,
-                    vectorFloat16Data: staleVec,
-                    status: .done
-                )
-            }
-            try await index.upsertEmbeddings(staleWrites)
+            let first = entries[0]
+            let otherVersion = FileMetadataRecord.currentEmbeddingModelVersion + 1
+            try await index.upsertEmbedding(path: first.path, fileSize: first.fileSize, mtime: first.modificationTime,
+                modelVersion: otherVersion, dimensions: AudioFeatureExtractor.expectedDimensions,
+                vectorFloat16Data: Data(repeating: 0x3C, count: AudioFeatureExtractor.expectedDimensions * 2), status: .done)
+            let scope = SimilarityScope(libraryIDs: [libID], folder: nil, dimensions: AudioFeatureExtractor.expectedDimensions)
+            #expect(try await index.loadCompactSimilaritySnapshot(scope: scope).snapshot.rowCount == 0)
+            #expect(await index.pendingEmbeddingEntries(activeLibraryIDs: [libID]).count == entries.count)
 
-            // Legacy v1 embeddings must NEVER be read, counted as ready, or compared in similarity search
-            let preSummary = await index.analysisProgressSummary(activeLibraryIDs: [libID])
-            #expect(preSummary.embeddingsReadyCount == 0)
-            #expect(await index.embeddingVectorRecord(forPath: entries[0].path) == nil)
-            #expect(await index.embeddingStatus(forPath: entries[0].path) == .pending)
-            #expect(await index.loadActiveEmbeddingMatrix(activeLibraryIDs: [libID], expectedDimensions: 512).rowCount == 0)
-            #expect(await index.pendingEmbeddingEntries(activeLibraryIDs: [libID], limit: 16).count == 4)
-
-            // On-demand search extracts current-spec seed without mixing stale v1 corpus rows
-            let engine = SimilaritySearchEngine(searchIndex: index)
-            let partialRes = try await engine.findSimilar(to: entries[0], activeLibraryIDs: [libID], limit: 3)
-            #expect(partialRes.analyzedCandidateCount == 1) // Only the newly extracted current-spec seed itself
-            #expect(partialRes.matches.isEmpty)
-            #expect(await index.embeddingVectorRecord(forPath: entries[0].path)?.modelVersion == FileMetadataRecord.currentEmbeddingModelVersion)
+            // Find Similar can generate just its seed and must not admit vectors from another model.
+            let partial = try await SimilaritySearchEngine(searchIndex: index).findSimilar(to: first, activeLibraryIDs: [libID], limit: 3)
+            #expect(partial.analyzedCandidateCount == 1 && partial.matches.isEmpty)
+            #expect(await index.embeddingVectorRecord(forPath: first.path)?.modelVersion == FileMetadataRecord.currentEmbeddingModelVersion)
         }
 
-        // 2. Reopening the database automatically purges stale model_version != current rows while keeping valid current rows
         let reopenedIndex = try SQLiteSearchIndex(databaseURL: dbURL)
-        #expect(await reopenedIndex.embeddingVectorRecord(forPath: entries[0].path)?.modelVersion == FileMetadataRecord.currentEmbeddingModelVersion)
-        #expect(await reopenedIndex.embeddingStatus(forPath: entries[1].path) == .pending)
-        let pendingAfterReopen = await reopenedIndex.pendingEmbeddingEntries(activeLibraryIDs: [libID], limit: 16)
-        #expect(pendingAfterReopen.count == 3)
-
-        // Verify stale rows were physically purged from SQLite, not merely hidden by a query filter
-        var inspectDB: OpaquePointer?
-        #expect(sqlite3_open_v2(dbURL.path, &inspectDB, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
-        defer { if let inspectDB { sqlite3_close(inspectDB) } }
-        var countStmt: OpaquePointer?
-        #expect(sqlite3_prepare_v2(inspectDB, "SELECT COUNT(*) FROM audio_embeddings WHERE model_version != \(FileMetadataRecord.currentEmbeddingModelVersion);", -1, &countStmt, nil) == SQLITE_OK)
-        #expect(sqlite3_step(countStmt) == SQLITE_ROW)
-        #expect(sqlite3_column_int(countStmt, 0) == 0)
-        sqlite3_finalize(countStmt)
-
-        // 3. Background re-analysis populates all remaining files with current peak-normalized spec
+        #expect(await reopenedIndex.embeddingStatus(for: entries[0]) == .done)
+        #expect(await reopenedIndex.pendingEmbeddingEntries(activeLibraryIDs: [libID]).count == 3)
+        // Background analysis fills the remaining vectors using the same model.
         let engine = SimilaritySearchEngine(searchIndex: reopenedIndex)
         let settings = SettingsStore(storageURL: dir.appendingPathComponent("settings.json"))
         let coordinator = BackgroundAnalysisCoordinator(
@@ -650,7 +619,7 @@ struct AcousticAndMusicalAnalysisTests {
         #expect(postRes.matches.first?.entry.name == "kick_quiet_24dB.wav")
     }
 
-    // MARK: - 6. Duration-Grid Integrated BPM Engine & Selective Cache Upgrade Regression Suite
+    // MARK: - 6. Duration-Grid BPM Regression Suite
 
     private func makeSlowPadProgression(
         sr: Double = 44100,
@@ -864,9 +833,9 @@ struct AcousticAndMusicalAnalysisTests {
         #expect(MusicalAnalyzer.analyze(monoSamples: randHits, sampleRate: sr, fileDuration: 4.0).bpm == nil)
     }
 
-    @Test("Legacy v2 BPM maintenance remains separate from the tonal refresh and preserves embeddings")
-    func selectiveBPMCacheInvalidationPreservesUnaffectedCaches() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glint_bpm_v3_cache_\(UUID().uuidString)")
+    @Test("Current DSP indexes tempo and short roots without overwriting tagged tempo or valid embeddings")
+    func musicalQueuePreservesEmbeddings() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glint_musical_queue_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -881,7 +850,7 @@ struct AcousticAndMusicalAnalysisTests {
         try writeWAV(url: sub808URL, samples: make808Kick(dur: 0.65, sustainHz: 32.703))
 
         let libID = UUID()
-        let dbURL = dir.appendingPathComponent("v2_upgrade.sqlite")
+        let dbURL = dir.appendingPathComponent("musical.sqlite")
         func makeEntry(_ url: URL) throws -> FileEntry {
             let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
             return FileEntry(
@@ -899,98 +868,21 @@ struct AcousticAndMusicalAnalysisTests {
         let subEntry = try makeEntry(sub808URL)
         let allEntries = [padEntry, drumsEntry, taggedEntry, subEntry]
 
-        // Sentinel embedding vector (v2 current spec) + sentinel Key (`Dm`) to prove ZERO destruction/re-generation!
         let sentinelVec = AudioFeatureExtractor.encodeFloat16Vector([Float](repeating: 1.0 / sqrt(512.0), count: 512))
-        let sentinelKey = MusicalKey(parsing: "Dm")!
-        let sentinelRoot = RootNote(pitchClass: 0, octave: 1, midiNote: 24)
+        let index = try SQLiteSearchIndex(databaseURL: dbURL)
+        try await index.syncLibrary(libraryID: libID, entries: allEntries)
+        try await index.recordDropUsage(entries: [drumsEntry], at: 1700005000.0)
+        try await index.upsertEmbeddings(allEntries.map { entry in
+            EmbeddingWriteRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                modelVersion: FileMetadataRecord.currentEmbeddingModelVersion, dimensions: 512,
+                vectorFloat16Data: sentinelVec, status: .done)
+        })
+        try await index.upsertMetadata(allEntries.map(MetadataExtractor.extractFastMetadata(for:)))
+        let pending = await index.pendingMusicalAnalysisEntries(activeLibraryIDs: [libID])
+        #expect(Set(pending.map(\.path)) == Set(allEntries.map(\.path)))
+        #expect(await index.pendingEmbeddingEntries(activeLibraryIDs: [libID]).isEmpty)
 
-        // 1. Seed a realistic pre-upgrade (musicalAnalysisVersion = 2) database
-        do {
-            let index = try SQLiteSearchIndex(databaseURL: dbURL)
-            try await index.syncLibrary(libraryID: libID, entries: allEntries)
-            try await index.recordDropUsage(entries: [drumsEntry], at: 1700005000.0)
-
-            let v2Metas: [FileMetadataRecord] = [
-                // Slow pad: v2 missed BPM (`nil`), already analyzed Key `Dm`
-                FileMetadataRecord(
-                    path: padEntry.path, fileSize: padEntry.fileSize, mtime: padEntry.modificationTime,
-                    duration: 8.0, sampleRate: 44100, channels: 1, formatLabel: "WAV",
-                    bpm: nil, bpmSource: .none, bpmConfidence: nil,
-                    musicalKey: sentinelKey, keySource: .analyzed, keyConfidence: 0.88,
-                    musicalAnalysisStatus: .done, musicalAnalysisVersion: 2
-                ),
-                // Neutral drum loop: v2 had stale analyzed BPM `127.6`
-                FileMetadataRecord(
-                    path: drumsEntry.path, fileSize: drumsEntry.fileSize, mtime: drumsEntry.modificationTime,
-                    duration: 3.75, sampleRate: 44100, channels: 1, formatLabel: "WAV",
-                    bpm: 127.6, bpmSource: .analyzed, bpmConfidence: 0.70,
-                    musicalAnalysisStatus: .done, musicalAnalysisVersion: 2
-                ),
-                // Authoritative BPM fast-forwards to v3, but the v2 inferred key still needs v5.
-                FileMetadataRecord(
-                    path: taggedEntry.path, fileSize: taggedEntry.fileSize, mtime: taggedEntry.modificationTime,
-                    duration: 3.75, sampleRate: 44100, channels: 1, formatLabel: "WAV",
-                    bpm: 128.0, bpmSource: .filename, bpmConfidence: 0.96,
-                    musicalKey: sentinelKey, keySource: .analyzed, keyConfidence: 0.81,
-                    musicalAnalysisStatus: .done, musicalAnalysisVersion: 2
-                ),
-                // Short 808 one-shot: keep its cached root visible until tonal reanalysis.
-                FileMetadataRecord(
-                    path: subEntry.path, fileSize: subEntry.fileSize, mtime: subEntry.modificationTime,
-                    duration: 0.65, sampleRate: 44100, channels: 1, formatLabel: "WAV",
-                    rootNote: sentinelRoot, rootNoteSource: .analyzed, rootNoteConfidence: 0.95,
-                    musicalAnalysisStatus: .notApplicable, musicalAnalysisVersion: 2
-                )
-            ]
-            try await index.upsertMetadata(v2Metas)
-
-            let v2Embeds = allEntries.map { e in
-                EmbeddingWriteRecord(
-                    path: e.path, fileSize: e.fileSize, mtime: e.modificationTime,
-                    modelVersion: FileMetadataRecord.currentEmbeddingModelVersion,
-                    dimensions: 512, vectorFloat16Data: sentinelVec, status: .done
-                )
-            }
-            try await index.upsertEmbeddings(v2Embeds)
-        }
-
-        // Reopen under v5: run the historical BPM migration and queue tonal work.
         let reopened = try SQLiteSearchIndex(databaseURL: dbURL)
-
-        // Embeddings & usage history MUST remain 100% untouched (zero purge, zero pending re-extraction!)
-        #expect(await reopened.pendingEmbeddingEntries(activeLibraryIDs: [libID], limit: 16).isEmpty)
-        for e in allEntries {
-            #expect(await reopened.embeddingVectorRecord(forPath: e.path)?.data == sentinelVec)
-        }
-        #expect(await reopened.usageStats(forPath: drumsEntry.path)?.useCount == 1)
-
-        // The BPM migration must not stamp the inferred key as current or discard it.
-        let taggedPre = await reopened.metadata(forPath: taggedEntry.path)
-        #expect(taggedPre?.musicalAnalysisVersion == 3)
-        #expect(taggedPre?.bpm == 128.0 && taggedPre?.bpmSource == .filename)
-        #expect(taggedPre?.musicalKey == sentinelKey && taggedPre?.keySource == .analyzed)
-
-        // Stale v2 analyzed BPM cleared immediately (no old-spec leak!), while v2 Key & RootNote survive intact!
-        let drumsPre = await reopened.metadata(forPath: drumsEntry.path)
-        #expect(drumsPre?.bpm == nil && drumsPre?.bpmSource == MetadataSource.none)
-        #expect(drumsPre?.musicalAnalysisVersion == 2)
-
-        let padPre = await reopened.metadata(forPath: padEntry.path)
-        #expect(padPre?.musicalKey == sentinelKey && padPre?.keyConfidence == 0.88)
-        #expect(padPre?.musicalAnalysisVersion == 2)
-
-        let subPre = await reopened.metadata(forPath: subEntry.path)
-        #expect(subPre?.rootNote == sentinelRoot && subPre?.rootNoteSource == .analyzed)
-
-        // The three long clips need a key attempt, and the sub one-shot needs only a root attempt.
-        let pendingPre = await reopened.pendingMusicalAnalysisEntries(activeLibraryIDs: [libID], limit: 16)
-        #expect(Set(pendingPre.map(\.path)) == Set(allEntries.map(\.path)))
-        let summaryPre = await reopened.analysisProgressSummary(activeLibraryIDs: [libID])
-        #expect(summaryPre.embeddingsReadyCount == 4)
-        #expect(summaryPre.musicalPendingCount == 4)
-        #expect(summaryPre.musicalAnalyzedCount == 0)
-
-        // BPM v2 results are upgraded where needed; old key attempts are replaced in the same pass.
         let settings = SettingsStore(storageURL: dir.appendingPathComponent("settings.json"))
         let coordinator = BackgroundAnalysisCoordinator(
             searchIndex: reopened,
@@ -1007,15 +899,15 @@ struct AcousticAndMusicalAnalysisTests {
         let taggedPost = await reopened.metadata(forPath: taggedEntry.path)
         #expect(taggedPost?.bpm == 128.0 && taggedPost?.bpmSource == .filename)
         #expect(taggedPost?.musicalKey == nil && taggedPost?.keySource == MetadataSource.none)
-        #expect(padPost?.musicalAnalysisVersion == FileMetadataRecord.currentMusicalAnalysisVersion)
+        #expect(padPost?.musicalAnalysisStatus == .done)
 
         let drumsPost = await reopened.metadata(forPath: drumsEntry.path)
         #expect(drumsPost?.bpm == 128.0 && drumsPost?.bpmSource == .analyzed)
-        #expect(drumsPost?.musicalAnalysisVersion == FileMetadataRecord.currentMusicalAnalysisVersion)
+        #expect(drumsPost?.musicalAnalysisStatus == .done)
         let subPost = await reopened.metadata(forPath: subEntry.path)
         #expect(subPost?.rootNote?.midiNote == 24 && subPost?.rootNoteSource == .analyzed)
         #expect(subPost?.musicalAnalysisStatus == .notApplicable)
-        #expect(subPost?.musicalAnalysisVersion == FileMetadataRecord.currentMusicalAnalysisVersion)
+        #expect(await reopened.usageStats(forPath: drumsEntry.path)?.useCount == 1)
 
         // Embeddings still contain exact sentinel bytes (never regenerated!) and zero pending musical items remain
         for e in allEntries {

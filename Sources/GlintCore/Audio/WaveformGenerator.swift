@@ -26,45 +26,48 @@ public struct FileCacheKey: Hashable, Sendable {
 
 /// Fast Accelerate (`vDSP`) waveform peak generator with bounded LRU caching.
 public final class WaveformGenerator: @unchecked Sendable {
-    private let cache: LRUCache<FileCacheKey, WaveformData>
+    private struct CacheKey: Hashable {
+        let file: FileCacheKey
+        let bins: Int
+    }
+    private let cache: LRUCache<CacheKey, WaveformData>
 
     public init(maxCachedWaveforms: Int = 512) {
         self.cache = LRUCache(maxTotalCost: maxCachedWaveforms * 2048, maxCount: maxCachedWaveforms)
     }
 
-    public func cachedWaveform(for key: FileCacheKey) -> WaveformData? {
-        cache.value(forKey: key)
+    public func cachedWaveform(for key: FileCacheKey, binCount: Int = 240) -> WaveformData? {
+        cache.value(forKey: CacheKey(file: key, bins: max(16, binCount)))
+    }
+
+    @inline(__always)
+    private static func magnitude(_ samples: UnsafePointer<Float>, _ count: Int) -> Float {
+        var result: Float = 0
+        vDSP_maxmgv(samples, 1, &result, vDSP_Length(count))
+        return result
     }
 
     @inline(__always)
     private static func accumulateBins(
-        peaks: inout [Float],
-        left: UnsafePointer<Float>,
-        right: UnsafePointer<Float>?,
-        chunkLen: Int,
-        globalFrame: Int64,
-        totalFrames: Int64,
-        framesPerBin: Double
+        peaks: inout [Float], chunkLen: Int, globalFrame: Int64, totalFrames: Int64,
+        magnitude: (_ offset: Int, _ count: Int) -> Float
     ) {
         let bins = peaks.count
-        let startBin = min(bins - 1, Int(Double(globalFrame) / framesPerBin))
-        let endBin = min(bins - 1, Int(Double(globalFrame + Int64(chunkLen)) / framesPerBin))
+        let startBin = min(bins - 1, Int(Double(globalFrame) * Double(bins) / Double(totalFrames)))
+        let endBin = min(bins - 1, Int(Double(globalFrame + Int64(chunkLen)) * Double(bins) / Double(totalFrames)))
+        let (width, remainder) = totalFrames.quotientAndRemainder(dividingBy: Int64(bins))
+        func edge(_ index: Int) -> Int64 {
+            Int64(index) * width + Int64(index) * remainder / Int64(bins)
+        }
         for b in startBin...endBin {
-            let binStart = Int64(Double(b) * framesPerBin)
-            let binEnd = min(totalFrames, max(binStart + 1, Int64(Double(b + 1) * framesPerBin)))
+            let binStart = edge(b)
+            let binEnd = min(totalFrames, max(binStart + 1, edge(b + 1)))
             let localStart = max(0, Int(binStart - globalFrame))
             let localEnd = min(chunkLen, Int(binEnd - globalFrame))
             let len = localEnd - localStart
-            if len <= 0 { continue }
-            var maxL: Float = 0
-            vDSP_maxmgv(left.advanced(by: localStart), 1, &maxL, vDSP_Length(len))
-            var binPeak = max(peaks[b], maxL)
-            if let right {
-                var maxR: Float = 0
-                vDSP_maxmgv(right.advanced(by: localStart), 1, &maxR, vDSP_Length(len))
-                if maxR > binPeak { binPeak = maxR }
+            if len > 0 {
+                peaks[b] = min(1, max(peaks[b], magnitude(localStart, len)))
             }
-            peaks[b] = min(1.0, binPeak)
         }
     }
 
@@ -83,7 +86,6 @@ public final class WaveformGenerator: @unchecked Sendable {
         }
 
         var peaks = [Float](repeating: 0, count: bins)
-        let framesPerBin = Double(totalFrames) / Double(bins)
         var globalFrame: Int64 = 0
         let chunkCount = min(snap.leftChunks.count, snap.rightChunks.count)
 
@@ -95,10 +97,9 @@ public final class WaveformGenerator: @unchecked Sendable {
             lChunk.withUnsafeBufferPointer { lBuf in
                 rChunk.withUnsafeBufferPointer { rBuf in
                     guard let lPtr = lBuf.baseAddress, let rPtr = rBuf.baseAddress else { return }
-                    Self.accumulateBins(
-                        peaks: &peaks, left: lPtr, right: rPtr, chunkLen: chunkLen,
-                        globalFrame: globalFrame, totalFrames: totalFrames, framesPerBin: framesPerBin
-                    )
+                    Self.accumulateBins(peaks: &peaks, chunkLen: chunkLen, globalFrame: globalFrame, totalFrames: totalFrames) { offset, count in
+                        max(Self.magnitude(lPtr + offset, count), Self.magnitude(rPtr + offset, count))
+                    }
                 }
             }
             globalFrame += Int64(chunkLen)
@@ -106,83 +107,53 @@ public final class WaveformGenerator: @unchecked Sendable {
 
         let result = WaveformData(peaks: peaks, duration: duration)
         if let cacheKey {
-            cache.setValue(result, forKey: cacheKey, cost: peaks.count * MemoryLayout<Float>.stride)
+            store(result, for: cacheKey)
         }
         return result
     }
 
-    /// Generates a fast overview waveform directly from an audio file without loading huge files into RAM.
+    func store(_ waveform: WaveformData, for key: FileCacheKey) {
+        cache.setValue(waveform, forKey: CacheKey(file: key, bins: waveform.peaks.count),
+                       cost: waveform.peaks.count * MemoryLayout<Float>.stride)
+    }
+
+    /// Exact source overview. A single forward decode visits each frame, including peaks between
+    /// former sparse samples, without seeking compressed streams or storing the decoded file.
     public func generateWaveform(
         for url: URL,
         cacheKey: FileCacheKey,
         binCount: Int = 240,
         isCancelled: () -> Bool = { false }
     ) -> WaveformData? {
-        if let cached = cache.value(forKey: cacheKey) { return cached }
-        guard let audioFile = try? AVAudioFile(forReading: url) else { return nil }
-
-        let format = audioFile.processingFormat
-        let sampleRate = format.sampleRate
-        let totalFrames = audioFile.length
-        guard sampleRate > 0, totalFrames > 0 else {
-            return WaveformData(peaks: Array(repeating: 0, count: binCount), duration: 0)
-        }
-
-        let duration = Double(totalFrames) / sampleRate
+        guard !isCancelled() else { return nil }
         let bins = max(16, binCount)
-        var peaks = [Float](repeating: 0, count: bins)
+        if let cached = cachedWaveform(for: cacheKey, binCount: bins) { return cached }
+        guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false) else { return nil }
+        let format = file.processingFormat
+        let totalFrames = file.length
         let channels = Int(format.channelCount)
-        let sequentialThreshold = AVAudioFramePosition(sampleRate * 20.0)
+        guard format.sampleRate > 0, totalFrames > 0, channels > 0 else { return nil }
 
-        if totalFrames <= sequentialThreshold {
-            let chunkCapacity: AVAudioFrameCount = 16384
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkCapacity) else { return nil }
-            var framesRead: AVAudioFramePosition = 0
-            let framesPerBin = Double(totalFrames) / Double(bins)
-
-            while framesRead < totalFrames {
-                if isCancelled() { return nil }
-                let toRead = AVAudioFrameCount(min(AVAudioFramePosition(chunkCapacity), totalFrames - framesRead))
-                buffer.frameLength = 0
-                do { try audioFile.read(into: buffer, frameCount: toRead) } catch { break }
-                let actual = Int(buffer.frameLength)
-                if actual == 0 { break }
-                if let chData = buffer.floatChannelData, channels > 0 {
-                    Self.accumulateBins(
-                        peaks: &peaks, left: chData[0], right: channels >= 2 ? chData[1] : nil,
-                        chunkLen: actual, globalFrame: framesRead, totalFrames: totalFrames, framesPerBin: framesPerBin
-                    )
-                }
-                framesRead += AVAudioFramePosition(actual)
+        let capacity = AVAudioFrameCount(min(totalFrames, 16_384))
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+        var peaks = [Float](repeating: 0, count: bins)
+        var framesRead: Int64 = 0
+        while framesRead < totalFrames {
+            if isCancelled() { return nil }
+            let toRead = AVAudioFrameCount(min(Int64(capacity), totalFrames - framesRead))
+            do { try file.read(into: buffer, frameCount: toRead) } catch { return nil }
+            let count = Int(buffer.frameLength)
+            guard count > 0, let samples = buffer.floatChannelData else { return nil }
+            Self.accumulateBins(peaks: &peaks, chunkLen: count, globalFrame: framesRead, totalFrames: totalFrames) { offset, length in
+                var peak: Float = 0
+                for channel in 0..<channels { peak = max(peak, Self.magnitude(samples[channel] + offset, length)) }
+                return peak
             }
-        } else {
-            let sampleSlice: AVAudioFrameCount = 2048
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: sampleSlice) else { return nil }
-            let stride = Double(totalFrames) / Double(bins)
-
-            for b in 0..<bins {
-                if isCancelled() { return nil }
-                let pos = min(totalFrames - 1, AVAudioFramePosition(Double(b) * stride))
-                let toRead = AVAudioFrameCount(min(AVAudioFramePosition(sampleSlice), totalFrames - pos))
-                audioFile.framePosition = pos
-                buffer.frameLength = 0
-                do { try audioFile.read(into: buffer, frameCount: toRead) } catch { continue }
-                let actual = Int(buffer.frameLength)
-                guard actual > 0, let chData = buffer.floatChannelData, channels > 0 else { continue }
-                var maxL: Float = 0
-                vDSP_maxmgv(chData[0], 1, &maxL, vDSP_Length(actual))
-                var binPeak = maxL
-                if channels >= 2 {
-                    var maxR: Float = 0
-                    vDSP_maxmgv(chData[1], 1, &maxR, vDSP_Length(actual))
-                    if maxR > binPeak { binPeak = maxR }
-                }
-                peaks[b] = min(1.0, binPeak)
-            }
+            framesRead += Int64(count)
         }
-
-        let result = WaveformData(peaks: peaks, duration: duration)
-        cache.setValue(result, forKey: cacheKey, cost: peaks.count * MemoryLayout<Float>.stride)
+        guard !isCancelled() else { return nil }
+        let result = WaveformData(peaks: peaks, duration: Double(totalFrames) / format.sampleRate)
+        store(result, for: cacheKey)
         return result
     }
 }

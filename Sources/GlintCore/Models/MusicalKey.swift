@@ -299,129 +299,54 @@ internal enum AnalysisAuthority {
     }
 
     static func hasCompletedBPM(_ meta: FileMetadataRecord?) -> Bool {
-        hasAuthoritativeBPM(meta) || hasCompleted(meta, since: FileMetadataRecord.bpmAnalysisVersion,
-            preservingValueOnFailure: meta?.bpmSource == .analyzed && meta?.bpm != nil)
+        hasAuthoritativeBPM(meta) || meta?.musicalAnalysisStatus == .done
+            || (meta?.musicalAnalysisStatus == .failed && meta?.bpmSource == .analyzed && meta?.bpm != nil)
     }
 
     static func hasCompletedKey(_ meta: FileMetadataRecord?) -> Bool {
-        hasAuthoritativeKey(meta) || hasCompleted(meta, since: FileMetadataRecord.currentKeyAnalysisVersion)
+        hasAuthoritativeKey(meta) || meta?.musicalAnalysisStatus == .done
     }
 
     static func hasCompletedRoot(_ meta: FileMetadataRecord?) -> Bool {
-        if hasExactAuthoritativeRoot(meta) { return true }
-        guard let meta, meta.musicalAnalysisVersion >= FileMetadataRecord.rootAnalysisVersion else { return false }
-        if meta.musicalAnalysisStatus == .notApplicable, let duration = meta.duration,
-           duration >= minRootNoteDuration && duration < minMusicalAnalysisDuration { return true }
-        return hasCompleted(meta, since: FileMetadataRecord.rootAnalysisVersion,
-                            preservingValueOnFailure: meta.rootNoteSource == .analyzed && meta.rootNote != nil)
+        hasExactAuthoritativeRoot(meta) || meta?.musicalAnalysisStatus == .done || meta?.musicalAnalysisStatus == .notApplicable
+            || (meta?.musicalAnalysisStatus == .failed && meta?.rootNoteSource == .analyzed && meta?.rootNote != nil)
     }
 
-    private static func hasCompleted(_ meta: FileMetadataRecord?, since version: Int, preservingValueOnFailure: Bool = false) -> Bool {
-        guard let meta, meta.musicalAnalysisVersion >= version else { return false }
-        return meta.musicalAnalysisStatus == .done || (preservingValueOnFailure && meta.musicalAnalysisStatus == .failed)
+    static func initialMusicalAnalysisStatus(for record: FileMetadataRecord) -> AnalysisStatus {
+        guard let duration = record.duration else { return .pending }
+        if duration < minMusicalAnalysisDuration {
+            let needsShortRoot = duration >= minRootNoteDuration && record.musicalKey == nil && !hasExactAuthoritativeRoot(record)
+            return needsShortRoot ? .pending : .notApplicable
+        }
+        return hasAuthoritativeBPM(record) && hasAuthoritativeKey(record) ? .done : .pending
     }
 
-    static func initialMusicalAnalysisStatus(for record: FileMetadataRecord) -> (status: AnalysisStatus, version: Int) {
-        if let dur = record.duration, dur < minMusicalAnalysisDuration {
-            let needsShortRoot = dur >= minRootNoteDuration
-                && record.musicalKey == nil
-                && !hasExactAuthoritativeRoot(record)
-            return needsShortRoot ? (.pending, 0) : (.notApplicable, FileMetadataRecord.currentMusicalAnalysisVersion)
+    /// Materialized queue state; a completed pass may legitimately have no confident estimate.
+    private static func queueState(_ status: AnalysisStatus) -> Int32 {
+        switch status {
+        case .pending: 0
+        case .done: 1
+        case .failed: 2
+        case .notApplicable: 3
         }
-        if hasAuthoritativeBPM(record) && hasAuthoritativeKey(record) {
-            return (.done, FileMetadataRecord.currentMusicalAnalysisVersion)
-        }
-        return (.pending, 0)
     }
 
-    static func needsMusicalAnalysis(for meta: FileMetadataRecord?, category: MusicFileCategory) -> Bool {
-        guard category == .audio, let meta else { return false }
-        guard meta.musicalAnalysisStatus != .failed else { return false }
-        if let dur = meta.duration, dur < minMusicalAnalysisDuration {
-            return dur >= minRootNoteDuration && meta.musicalKey == nil && !hasCompletedRoot(meta)
-                && (meta.musicalAnalysisStatus != .notApplicable || meta.musicalAnalysisVersion > 0)
-        }
-        if meta.musicalAnalysisStatus == .notApplicable && meta.musicalAnalysisVersion > 0 { return false }
-        return !hasCompletedBPM(meta) || !hasCompletedKey(meta)
-            || (!hasAuthoritativeKey(meta) && !hasCompletedRoot(meta))
-    }
-
-    static func needsOnDemandMusicalAnalysis(
-        for meta: FileMetadataRecord,
-        category: MusicFileCategory,
-        featureStatus: AnalysisStatus
-    ) -> Bool {
-        guard category == .audio else { return false }
-        if meta.musicalAnalysisStatus == .failed || needsMusicalAnalysis(for: meta, category: category) {
-            return true
-        }
-        if meta.musicalAnalysisStatus == .notApplicable && meta.musicalAnalysisVersion == 0 {
-            if meta.duration == nil { return true }
-            return featureStatus != .done
-                && (meta.duration ?? 0) >= minRootNoteDuration
-                && !hasExactAuthoritativeRoot(meta)
-        }
-        return false
-    }
-
-    /// Computes materialized v7 index flags `(meta_ok, feat_state, mus_state)` from the file row and its derived records.
+    /// Computes materialized index flags `(meta_ok, feat_state, mus_state)` for the current cache epoch.
     static func computeFlags(
         category: MusicFileCategory,
         fileSize: Int64,
         mtime: TimeInterval,
-        metadata: FileMetadataRecord?,
+        metadataStatus: AnalysisStatus?,
         embedding: ExistingEmbeddingMeta?
     ) -> AnalysisFlags {
-        let minMetaVer = category == .midi
-            ? FileMetadataRecord.currentMIDIMetadataVersion
-            : FileMetadataRecord.currentMetadataVersion
-        let freshMeta: FileMetadataRecord? = metadata.flatMap { m in
-            signaturesMatch(m.fileSize, m.mtime, fileSize, mtime) && m.metadataVersion >= minMetaVer ? m : nil
-        }
-        let metaOK: Int32 = freshMeta != nil ? 1 : 0
-
-        let freshEmb: ExistingEmbeddingMeta? = embedding.flatMap { e in
+        let freshEmb = embedding.flatMap { e in
             signaturesMatch(e.fileSize, e.mtime, fileSize, mtime)
                 && e.modelVersion == FileMetadataRecord.currentEmbeddingModelVersion ? e : nil
         }
-
-        let featState: Int32
-        if category == .audio || category == .impulseResponse, let emb = freshEmb {
-            switch emb.effectiveStatus {
-            case .done: featState = 1
-            case .failed: featState = 2
-            case .notApplicable: featState = 3
-            case .pending: featState = 0
-            }
-        } else {
-            featState = 0
-        }
-
-        let musState: Int32
-        if category == .audio, let m = freshMeta {
-            if m.musicalAnalysisStatus == .failed {
-                musState = 2
-            } else if needsMusicalAnalysis(for: m, category: category) {
-                musState = 0
-            } else if m.musicalAnalysisStatus == .done {
-                musState = 1
-            } else if m.musicalAnalysisStatus == .notApplicable && m.musicalAnalysisVersion > 0 {
-                musState = 3
-            } else if let dur = m.duration, dur < minRootNoteDuration {
-                musState = 3
-            } else if let dur = m.duration, dur < minMusicalAnalysisDuration,
-                      m.rootNoteSource == .embedded || m.rootNoteSource == .midi
-                          || m.rootNote?.octave != nil
-                          || (m.musicalAnalysisStatus == .notApplicable && freshEmb?.status == .done) {
-                musState = 3
-            } else {
-                musState = 0
-            }
-        } else {
-            musState = 0
-        }
-
-        return AnalysisFlags(metaOK: metaOK, featState: featState, musState: musState)
+        let featState = category == .audio || category == .impulseResponse
+            ? queueState(freshEmb?.effectiveStatus ?? .pending) : 0
+        let musState = category == .audio ? queueState(metadataStatus ?? .pending) : 0
+        return AnalysisFlags(metaOK: metadataStatus == nil ? 0 : 1, featState: featState, musState: musState)
     }
 
     /// Merges incoming fast header/filename metadata with any existing DB row, preserving valid
@@ -463,13 +388,8 @@ internal enum AnalysisAuthority {
                 out.rootNoteConfidence = nil
             }
         }
-        if out.musicalAnalysisStatus == .pending {
-            if sameSig {
-                out.musicalAnalysisStatus = existing.musicalAnalysisStatus
-                out.musicalAnalysisVersion = existing.musicalAnalysisVersion
-            } else {
-                out.musicalAnalysisVersion = 0
-            }
+        if out.musicalAnalysisStatus == .pending && sameSig {
+            out.musicalAnalysisStatus = existing.musicalAnalysisStatus
         }
         return out
     }
@@ -489,8 +409,7 @@ internal enum AnalysisAuthority {
         var out = existing
         if commit.status == .failed {
             out.musicalAnalysisStatus = .failed
-            // A failed decode is not evidence for a new key (including a new abstention).
-            // Keep the completed version as well as the old results, for display and retry.
+            // A failed decode is not evidence for a new result. Keep the last result of this file.
             out.updatedAt = commit.updatedAt
             return out
         }
@@ -517,8 +436,7 @@ internal enum AnalysisAuthority {
             }
         }
 
-        // A key-only/legacy BPM refresh must not replace a completed Root Note or its confidence.
-        // A BPM refresh of an authoritative key never attempts pitch estimation.
+        // Keep exact source tags and any pitch result already completed for this file.
         if !hasCompletedRoot(existing) && (commit.rootNote != nil || !hasAuthoritativeKey(existing)) {
             switch existing.rootNoteSource {
             case .embedded, .midi:
@@ -535,7 +453,6 @@ internal enum AnalysisAuthority {
             }
         }
         out.musicalAnalysisStatus = commit.status
-        out.musicalAnalysisVersion = commit.version
         out.updatedAt = commit.updatedAt
         return out
     }
@@ -566,22 +483,13 @@ private final class CoWBox<Value> {
 /// remains 8 bytes inline with a single ARC retain and zero per-field forwarding thunks.
 @dynamicMemberLookup
 public struct FileMetadataRecord: Hashable, @unchecked Sendable {
-    public static let currentMetadataVersion: Int = 2
-    static let currentMIDIMetadataVersion: Int = 3
-    // Milestones in a shared version. v5 re-evaluates Root Note and Key; normal BPM
-    // estimates remain valid unless the new waveform model positively finds one event.
-    static let rootAnalysisVersion = 5
-    static let bpmAnalysisVersion = 6
-    public static let currentKeyAnalysisVersion = 6
-    public static let currentMusicalAnalysisVersion = max(bpmAnalysisVersion, rootAnalysisVersion, currentKeyAnalysisVersion)
-    /// v2 = `-1 dBFS` peak-normalized `AudioFeaturePrint` (loudness-invariant across quiet and mastered samples).
+    /// Identity of the `-1 dBFS` peak-normalized `AudioFeaturePrint`; vectors cannot mix across models.
     public static let currentEmbeddingModelVersion: Int = 2
 
     public struct Payload: Hashable, Sendable {
         public var path: String
         public var fileSize: Int64
         public var mtime: TimeInterval
-        public var metadataVersion: Int
 
         public var duration: TimeInterval?
         public var sampleRate: Double?
@@ -615,7 +523,6 @@ public struct FileMetadataRecord: Hashable, @unchecked Sendable {
         public var rootNoteConfidence: Double?
 
         public var musicalAnalysisStatus: AnalysisStatus
-        public var musicalAnalysisVersion: Int
         public var updatedAt: TimeInterval
     }
 
@@ -641,8 +548,8 @@ public struct FileMetadataRecord: Hashable, @unchecked Sendable {
         box.value.path == entry.path && AnalysisAuthority.signaturesMatch(box.value.fileSize, box.value.mtime, entry.fileSize, entry.modificationTime)
     }
 
-    public func needsOnDemandMusicalAnalysis(category: MusicFileCategory, featureStatus: AnalysisStatus) -> Bool {
-        AnalysisAuthority.needsOnDemandMusicalAnalysis(for: self, category: category, featureStatus: featureStatus)
+    public func needsOnDemandMusicalAnalysis(category: MusicFileCategory) -> Bool {
+        category == .audio && (box.value.musicalAnalysisStatus == .pending || box.value.musicalAnalysisStatus == .failed)
     }
 
     internal init(payload: Payload) {
@@ -653,7 +560,6 @@ public struct FileMetadataRecord: Hashable, @unchecked Sendable {
         path: String,
         fileSize: Int64 = 0,
         mtime: TimeInterval = 0,
-        metadataVersion: Int = FileMetadataRecord.currentMetadataVersion,
         duration: TimeInterval? = nil,
         sampleRate: Double? = nil,
         bitDepth: Int? = nil,
@@ -679,13 +585,12 @@ public struct FileMetadataRecord: Hashable, @unchecked Sendable {
         rootNoteSource: MetadataSource = .none,
         rootNoteConfidence: Double? = nil,
         musicalAnalysisStatus: AnalysisStatus = .pending,
-        musicalAnalysisVersion: Int = 0,
         updatedAt: TimeInterval = Date().timeIntervalSince1970,
         midiPreviewBPM: Double? = nil
     ) {
         self.box = CoWBox(Payload(
             path: (path as NSString).standardizingPath,
-            fileSize: fileSize, mtime: mtime, metadataVersion: metadataVersion,
+            fileSize: fileSize, mtime: mtime,
             duration: duration, sampleRate: sampleRate, bitDepth: bitDepth, channels: channels,
             formatLabel: formatLabel, bitRate: bitRate, noteCount: noteCount, trackCount: trackCount,
             timeSignature: timeSignature, title: title, artist: artist, album: album, genre: genre,
@@ -693,7 +598,7 @@ public struct FileMetadataRecord: Hashable, @unchecked Sendable {
             bpmConflictNote: bpmConflictNote, midiPreviewBPM: midiPreviewBPM,
             musicalKey: musicalKey, keySource: keySource, keyConfidence: keyConfidence,
             rootNote: rootNote, rootNoteSource: rootNoteSource, rootNoteConfidence: rootNoteConfidence,
-            musicalAnalysisStatus: musicalAnalysisStatus, musicalAnalysisVersion: musicalAnalysisVersion,
+            musicalAnalysisStatus: musicalAnalysisStatus,
             updatedAt: updatedAt
         ))
     }

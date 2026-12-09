@@ -170,24 +170,58 @@ struct RedesignRegressionTests {
         #expect(nav.exitSimilar().viewport == vpBrowse) // search viewport no longer has a destination
     }
 
-    @Test("Open-time maintenance rolls back together with derived flags and does not rewrite cleared work")
-    func atomicCacheMaintenance() async throws {
-        let dir = try tempDir("glint-cache-maintenance")
+    @Test("A failed cache rebuild rolls back the schema, index and history before a clean retry")
+    func atomicCacheRebuild() async throws {
+        let dir = try tempDir("glint-cache-rebuild")
         defer { try? fm.removeItem(at: dir) }
         let url = dir.appendingPathComponent("index.sqlite"), id = UUID()
         let entry = FileEntry(path: "/Fixture/pad.wav", libraryID: id, fileSize: 50, modificationTime: 1)
         let reader = try SQLiteSearchIndex(databaseURL: url)
         try await reader.syncLibrary(libraryID: id, entries: [entry])
         try await reader.upsertMetadata([FileMetadataRecord(path: entry.path, fileSize: 50, mtime: 1, duration: 4,
-            bpm: 100, bpmSource: .analyzed, musicalAnalysisStatus: .done, musicalAnalysisVersion: 2)])
-        try execSQL(url, "CREATE TRIGGER reject_flags BEFORE UPDATE OF meta_ok ON files BEGIN SELECT RAISE(ABORT, 'injected'); END;")
+            bpm: 100, bpmSource: .analyzed, musicalAnalysisStatus: .done)])
+        try await reader.recordDropUsage(entries: [entry], at: 5)
+        try await reader.recordDropUsage(entries: [entry], at: 7)
+        // Fail the final derived CREATE INDEX, after the old tables and FTS have already been dropped in the transaction.
+        let stale = SQLiteSearchIndex.currentSchemaVersion - 1
+        try execSQL(url, """
+            PRAGMA user_version = \(stale);
+            DROP INDEX idx_meta_duration;
+            CREATE INDEX idx_meta_duration ON file_usage(last_used_at);
+            """)
         #expect(throws: SearchIndexError.self) { _ = try SQLiteSearchIndex(databaseURL: url) }
+        #expect(await reader.schemaVersion() == stale)
         #expect(await reader.metadata(forPath: entry.path)?.bpm == 100)
-        try execSQL(url, "DROP TRIGGER reject_flags;")
-        _ = try SQLiteSearchIndex(databaseURL: url)
-        #expect(await reader.metadata(forPath: entry.path)?.bpm == nil)
-        try execSQL(url, "CREATE TRIGGER no_rewrite BEFORE UPDATE ON files BEGIN SELECT RAISE(ABORT, 'redundant rewrite'); END;")
-        _ = try SQLiteSearchIndex(databaseURL: url) // still queued; nothing more to migrate
+        #expect(try await reader.search(query: SearchQuery("pad"), activeLibraryIDs: [id]).count == 1)
+        let prior = try #require(await reader.usageStats(forPath: entry.path))
+        #expect(prior.useCount == 2 && prior.firstUsedAt == 5 && prior.lastUsedAt == 7)
+
+        try execSQL(url, "DROP INDEX idx_meta_duration;")
+        async let first = Task.detached { try SQLiteSearchIndex(databaseURL: url) }.value
+        async let second = Task.detached { try SQLiteSearchIndex(databaseURL: url) }.value
+        for index in try await [first, second] {
+            #expect(await index.schemaVersion() == SQLiteSearchIndex.currentSchemaVersion)
+            #expect(await index.fileCount() == 0)
+            #expect(await index.metadata(forPath: entry.path) == nil)
+            #expect(await index.usageStats(forPath: entry.path) == prior)
+        }
+    }
+
+    @Test("An unknown newer cache schema is rejected without rewriting the stored rows")
+    func refusesFutureSchema() async throws {
+        let dir = try tempDir("glint-future-schema")
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("index.sqlite"), id = UUID()
+        let entry = FileEntry(path: "/Fixture/hat.wav", libraryID: id)
+        let index = try SQLiteSearchIndex(databaseURL: url)
+        try await index.syncLibrary(libraryID: id, entries: [entry])
+        try await index.recordDropUsage(entries: [entry], at: 11)
+        let future = SQLiteSearchIndex.currentSchemaVersion + 1
+        try execSQL(url, "PRAGMA user_version = \(future);")
+        #expect(throws: SearchIndexError.self) { _ = try SQLiteSearchIndex(databaseURL: url) }
+        #expect(await index.schemaVersion() == future)
+        #expect(await index.fileCount() == 1)
+        #expect(await index.usageStats(forPath: entry.path)?.firstUsedAt == 11)
     }
 
     @Test("Warm progress follows both connections and the current checkpointed footprint")
@@ -209,114 +243,49 @@ struct RedesignRegressionTests {
         #expect(after.metadataIndexedCount == 1)
     }
 
-    // MARK: - 3. Schema v6 -> v7 Migration & AnalysisAuthority Consistency
+    // MARK: - 3. Analysis Authority
 
-    @Test("Schema v6 -> v7 migration preserves data, builds materialized flags, and honors unified AnalysisAuthority")
-    func schemaV6ToV7MigrationAndAuthority() async throws {
-        let dir = try tempDir("glint-v6-v7")
-        defer { try? fm.removeItem(at: dir) }
-        let dbURL = dir.appendingPathComponent("index.sqlite")
+    @Test("Analysis readiness and DSP writeback both respect source authority")
+    func currentAnalysisAuthority() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
         let libID = UUID()
+        let auth = FileEntry(path: "/Lib/Loop_128BPM_Am.wav", libraryID: libID, fileSize: 1000, modificationTime: 50)
+        let weak = FileEntry(path: "/Lib/Weak_128.wav", libraryID: libID, fileSize: 1500, modificationTime: 55)
+        let raw = FileEntry(path: "/Lib/Raw_Loop.wav", libraryID: libID, fileSize: 2000, modificationTime: 60)
+        var authMeta = FileMetadataRecord(path: auth.path, fileSize: auth.fileSize, mtime: auth.modificationTime, duration: 4,
+            bpm: 128, bpmSource: .filename, bpmConfidence: 0.85,
+            musicalKey: MusicalKey(parsing: "Am"), keySource: .filename, keyConfidence: 0.92)
+        var weakMeta = FileMetadataRecord(path: weak.path, fileSize: weak.fileSize, mtime: weak.modificationTime, duration: 4,
+            bpm: 128, bpmSource: .filename, bpmConfidence: 0.78)
+        authMeta.musicalAnalysisStatus = AnalysisAuthority.initialMusicalAnalysisStatus(for: authMeta)
+        weakMeta.musicalAnalysisStatus = AnalysisAuthority.initialMusicalAnalysisStatus(for: weakMeta)
 
-        let authEntry = FileEntry(path: "/Lib/Loop_128BPM_Am.wav", libraryID: libID, fileSize: 1000, modificationTime: 50)
-        let weakEntry = FileEntry(path: "/Lib/Weak_128.wav", libraryID: libID, fileSize: 1500, modificationTime: 55)
-        let pendingEntry = FileEntry(path: "/Lib/Raw_Loop.wav", libraryID: libID, fileSize: 2000, modificationTime: 60)
+        try await index.syncLibrary(libraryID: libID, entries: [auth, weak, raw])
+        try await index.upsertMetadata([authMeta, weakMeta,
+            FileMetadataRecord(path: raw.path, fileSize: raw.fileSize, mtime: raw.modificationTime, duration: 4)])
+        try await index.upsertEmbedding(path: auth.path, fileSize: auth.fileSize, mtime: auth.modificationTime,
+            modelVersion: FileMetadataRecord.currentEmbeddingModelVersion,
+            dimensions: AudioFeatureExtractor.expectedDimensions,
+            vectorFloat16Data: Data(repeating: 0x3C, count: AudioFeatureExtractor.expectedDimensions * 2), status: .done)
+        let summary = await index.analysisProgressSummary(activeLibraryIDs: [libID])
+        #expect(summary.totalFiles == 3 && summary.metadataIndexedCount == 3)
+        #expect(summary.embeddingsReadyCount == 1 && summary.embeddingsPendingCount == 2)
+        #expect(summary.musicalAnalyzedCount == 1 && summary.musicalPendingCount == 2)
+        #expect(Set(await index.pendingMusicalAnalysisEntries(activeLibraryIDs: [libID]).map(\.path)) == [weak.path, raw.path])
 
-        do {
-            let idx = try SQLiteSearchIndex(databaseURL: dbURL)
-            try await idx.syncLibrary(libraryID: libID, entries: [authEntry, weakEntry, pendingEntry])
-            try await idx.upsertMetadata([
-                // Authoritative filename BPM (>= 0.80) and Key (>= 0.90) -> fast-forwarded across migration & preserved.
-                FileMetadataRecord(
-                    path: authEntry.path, fileSize: 1000, mtime: 50, duration: 4.0,
-                    bpm: 128, bpmSource: .filename, bpmConfidence: 0.85,
-                    musicalKey: MusicalKey(parsing: "Am"), keySource: .filename, keyConfidence: 0.92,
-                    musicalAnalysisStatus: .done, musicalAnalysisVersion: 2
-                ),
-                // Weak filename BPM (0.78 < 0.80) -> NOT authoritative under unified AnalysisAuthority, so re-queued.
-                FileMetadataRecord(
-                    path: weakEntry.path, fileSize: 1500, mtime: 55, duration: 4.0,
-                    bpm: 128, bpmSource: .filename, bpmConfidence: 0.78,
-                    musicalAnalysisStatus: .done, musicalAnalysisVersion: 2
-                ),
-                FileMetadataRecord(
-                    path: pendingEntry.path, fileSize: 2000, mtime: 60, duration: 4.0,
-                    musicalAnalysisStatus: .pending, musicalAnalysisVersion: 0
-                )
-            ])
-            let vec = Data(repeating: 0x3C, count: AudioFeatureExtractor.expectedDimensions * 2)
-            try await idx.upsertEmbedding(
-                path: authEntry.path, fileSize: 1000, mtime: 50,
-                modelVersion: FileMetadataRecord.currentEmbeddingModelVersion,
-                dimensions: AudioFeatureExtractor.expectedDimensions,
-                vectorFloat16Data: vec, status: .done
-            )
-            try await idx.recordDropUsage(entries: [authEntry], at: 100)
+        // In-flight DSP can update the weak guess, but cannot replace strong source tags.
+        let commits = [auth, weak].map { file in
+            MusicalAnalysisCommitRecord(path: file.path, bpm: 131, bpmConfidence: 0.90,
+                musicalKey: MusicalKey(parsing: "C"), keyConfidence: 0.90, rootNote: nil,
+                status: .done, source: FileCacheKey(path: file.path, fileSize: file.fileSize, mtime: file.modificationTime))
         }
-
-        // Simulate a genuine v6 database (no meta_ok/feat_state/mus_state columns, legacy indexes, user_version = 6).
-        try execSQL(dbURL, """
-        DROP TRIGGER IF EXISTS files_ai;
-        DROP TRIGGER IF EXISTS files_ad;
-        DROP TRIGGER IF EXISTS files_au;
-        CREATE TABLE files_v6 (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            library_id TEXT NOT NULL,
-            library_name TEXT NOT NULL,
-            path TEXT NOT NULL UNIQUE,
-            name TEXT NOT NULL,
-            parent_path TEXT NOT NULL,
-            display_parent_path TEXT NOT NULL,
-            search_text TEXT NOT NULL,
-            category TEXT NOT NULL,
-            file_size INTEGER NOT NULL,
-            mtime REAL NOT NULL
-        );
-        INSERT INTO files_v6 (id, library_id, library_name, path, name, parent_path, display_parent_path, search_text, category, file_size, mtime)
-        SELECT id, library_id, library_name, path, name, parent_path, display_parent_path, search_text, category, file_size, mtime FROM files;
-        DROP TABLE files;
-        ALTER TABLE files_v6 RENAME TO files;
-        CREATE INDEX idx_files_library_id ON files(library_id);
-        CREATE INDEX idx_files_category ON files(category);
-        PRAGMA user_version = 6;
-        """)
-
-        // Re-open -> migrates cleanly to v7.
-        let migrated = try SQLiteSearchIndex(databaseURL: dbURL)
-        #expect(await migrated.schemaVersion() == 7)
-        let summary = await migrated.analysisProgressSummary(activeLibraryIDs: [libID])
-        #expect(summary.totalFiles == 3)
-        #expect(summary.metadataIndexedCount == 3)
-        #expect(summary.embeddingsReadyCount == 1)
-        #expect(summary.embeddingsPendingCount == 2)
-        #expect(summary.musicalAnalyzedCount == 1) // authEntry fast-forwarded (0.85 >= 0.80)
-        #expect(summary.musicalPendingCount == 2)  // weakEntry (0.78 < 0.80) + pendingEntry
-        #expect(await migrated.usageHistoryCount() == 1)
-
-        // Attempting to overwrite authEntry's authoritative filename BPM/Key with DSP preserves filename tags,
-        // while weakEntry's 0.78 filename BPM is upgraded by DSP!
-        let commitTime = Date().timeIntervalSince1970 + 10
-        try await migrated.commitMusicalAnalyses([
-            MusicalAnalysisCommitRecord(
-                path: authEntry.path, bpm: 131.0, bpmConfidence: 0.90,
-                musicalKey: MusicalKey(parsing: "C"), keyConfidence: 0.90,
-                rootNote: nil, rootNoteConfidence: nil, bpmConflictNote: nil,
-                status: .done, version: FileMetadataRecord.currentMusicalAnalysisVersion,
-                updatedAt: commitTime, source: FileCacheKey(path: authEntry.path, fileSize: 1000, mtime: 50)
-            ),
-            MusicalAnalysisCommitRecord(
-                path: weakEntry.path, bpm: 131.0, bpmConfidence: 0.90,
-                musicalKey: nil, keyConfidence: nil,
-                rootNote: nil, rootNoteConfidence: nil, bpmConflictNote: nil,
-                status: .done, version: FileMetadataRecord.currentMusicalAnalysisVersion,
-                updatedAt: commitTime, source: FileCacheKey(path: weakEntry.path, fileSize: 1500, mtime: 55)
-            )
-        ])
-        let preserved = await migrated.metadata(forPath: authEntry.path)
+        try await index.commitMusicalAnalyses(commits)
+        let preserved = await index.metadata(forPath: auth.path)
         #expect(preserved?.bpm == 128 && preserved?.bpmSource == .filename)
         #expect(preserved?.musicalKey == MusicalKey(parsing: "Am") && preserved?.keySource == .filename)
-        let upgraded = await migrated.metadata(forPath: weakEntry.path)
-        #expect(upgraded?.bpm == 131.0 && upgraded?.bpmSource == .analyzed)
+        let upgraded = await index.metadata(forPath: weak.path)
+        #expect(upgraded?.bpm == 131 && upgraded?.bpmSource == .analyzed)
+        #expect(upgraded?.musicalKey == MusicalKey(parsing: "C") && upgraded?.keySource == .analyzed)
     }
 
     // MARK: - 4. MIDIFileParser.parseMetadata Exact Equivalence

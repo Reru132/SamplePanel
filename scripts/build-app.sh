@@ -52,6 +52,11 @@ xcrun actool --compile "$APP/Contents/Resources" \
     "$ROOT_DIR/Resources/Assets.xcassets" "$ROOT_DIR/Resources/AppIcon.icon"
 (cd "$STAGE" && /usr/libexec/PlistBuddy -c 'Merge asset-info.plist' "$APP/Contents/Info.plist")
 [[ "$(lipo -archs "$APP/Contents/MacOS/$APP_NAME")" == arm64 ]]
+BINARY_MIN_OS="$(vtool -show-build "$APP/Contents/MacOS/$APP_NAME" | awk '$1 == "minos" { print $2; exit }')"
+if [[ "$BINARY_MIN_OS" != "$MIN_OS" ]]; then
+    echo "Minimum macOS mismatch: binary=$BINARY_MIN_OS Info.plist=$MIN_OS" >&2
+    exit 1
+fi
 if [[ "$CONFIG" == release ]]; then
     strip -x "$APP/Contents/MacOS/$APP_NAME"
 fi

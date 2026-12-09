@@ -6,6 +6,9 @@ public struct MIDINoteEvent: Equatable, Sendable {
     public let pitch: UInt8
     public let velocity: UInt8
     public let channel: UInt8
+    let startOrder: UInt32
+    let endOrder: UInt32
+    let releaseVelocity: UInt8
 
     public var duration: TimeInterval { endTime - startTime }
     public var isPercussion: Bool { channel == 9 } // GM Channel 10 (0-indexed 9)
@@ -14,12 +17,16 @@ public struct MIDINoteEvent: Equatable, Sendable {
         self.init(startTime: startTime, endTime: startTime + max(0, duration), pitch: pitch, velocity: velocity, channel: channel)
     }
 
-    init(startTime: TimeInterval, endTime: TimeInterval, pitch: UInt8, velocity: UInt8, channel: UInt8) {
+    init(startTime: TimeInterval, endTime: TimeInterval, pitch: UInt8, velocity: UInt8, channel: UInt8,
+         startOrder: UInt32 = 0, endOrder: UInt32 = 0, releaseVelocity: UInt8 = 0) {
         self.startTime = startTime
         self.endTime = endTime
         self.pitch = pitch
         self.velocity = velocity
         self.channel = channel
+        self.startOrder = startOrder
+        self.endOrder = endOrder
+        self.releaseVelocity = releaseVelocity
     }
 }
 
@@ -35,9 +42,39 @@ public struct MIDIProgramEvent: Equatable, Sendable {
     }
 }
 
+/// Channel voice bytes (no padding payload). FF is reserved here for a recognized SMF GM/GS reset.
+struct MIDIMessage: Equatable, Sendable {
+    let status: UInt8
+    let data1: UInt8
+    let data2: UInt8
+
+    init(_ status: UInt8, _ data1: UInt8 = 0, _ data2: UInt8 = 0) {
+        self.status = status
+        self.data1 = data1
+        self.data2 = data2
+    }
+
+    var kind: UInt8 { status & 0xf0 }
+    var channel: UInt8 { status & 0x0f }
+    var releasesKeys: Bool { kind == 0xb0 && (data1 == 120 || data1 >= 123) }
+    static let reset = MIDIMessage(0xff)
+}
+
+struct MIDIPerformanceEvent: Equatable, Sendable {
+    let time: TimeInterval
+    let order: UInt32
+    let message: MIDIMessage
+}
+
 public struct MIDIFileData: Equatable, Sendable {
     public let notes: [MIDINoteEvent]
-    public let programChanges: [MIDIProgramEvent]
+    let performance: [MIDIPerformanceEvent]
+    public var programChanges: [MIDIProgramEvent] {
+        performance.compactMap { event in
+            let message = event.message
+            return message.kind == 0xc0 ? MIDIProgramEvent(time: event.time, channel: message.channel, program: message.data1) : nil
+        }
+    }
     public let duration: TimeInterval
     public let initialBPM: Double
     public let hasExplicitTempo: Bool
@@ -69,8 +106,18 @@ public struct MIDIFileData: Equatable, Sendable {
         minPitch: UInt8,
         maxPitch: UInt8
     ) {
+        let performance = programChanges.map {
+            MIDIPerformanceEvent(time: $0.time, order: 0, message: MIDIMessage(0xc0 | ($0.channel & 15), $0.program))
+        }.sorted { $0.time < $1.time }
+        self.init(notes: notes, performance: performance, duration: duration, initialBPM: initialBPM,
+                  hasExplicitTempo: hasExplicitTempo, trackCount: trackCount, timeSignature: timeSignature,
+                  keySignature: keySignature, minPitch: minPitch, maxPitch: maxPitch)
+    }
+
+    init(notes: [MIDINoteEvent], performance: [MIDIPerformanceEvent], duration: TimeInterval, initialBPM: Double,
+         hasExplicitTempo: Bool, trackCount: Int, timeSignature: String, keySignature: MusicalKey?, minPitch: UInt8, maxPitch: UInt8) {
         self.notes = notes
-        self.programChanges = programChanges
+        self.performance = performance
         self.duration = duration
         self.initialBPM = initialBPM
         self.hasExplicitTempo = hasExplicitTempo
@@ -100,13 +147,15 @@ public enum MIDIParseError: Error, LocalizedError, Equatable {
 
 /// Compile-time event sink eliminating runtime `collectEvents` branches and dead array allocations in `parseMetadata`.
 private protocol MIDITrackSink {
-    mutating func appendNote(startTick: UInt64, endTick: UInt64, pitch: UInt8, velocity: UInt8, channel: UInt8)
-    mutating func appendProgram(tick: UInt64, channel: UInt8, program: UInt8)
+    static var collectsPerformance: Bool { get }
+    mutating func appendNote(startTick: UInt64, endTick: UInt64, pitch: UInt8, velocity: UInt8, channel: UInt8,
+                             startOrder: UInt32, endOrder: UInt32, releaseVelocity: UInt8)
+    mutating func appendPerformance(tick: UInt64, order: UInt32, message: MIDIMessage)
 }
 
 /// Pure Swift Standard MIDI File (SMF Format 0 & 1) parser with full tempo map conversion.
 /// Operates zero-copy on mapped `Data` buffers and specializes `parseMetadata` at compile time
-/// via a zero-cost `MetadataTrackSink` (no note/program array allocations, tempo binary search, or sorting).
+/// via a zero-cost `MetadataTrackSink` (no event arrays, tempo lookup per event, or sorting).
 public enum MIDIFileParser {
     private static let mthdTag: UInt32 = 0x4D546864 // "MThd"
     private static let mtrkTag: UInt32 = 0x4D54726B // "MTrk"
@@ -122,41 +171,50 @@ public enum MIDIFileParser {
         let pitch: UInt8
         let velocity: UInt8
         let channel: UInt8
+        let startOrder: UInt32
+        let endOrder: UInt32
+        let releaseVelocity: UInt8
     }
 
-    private struct RawProgram {
+    private struct RawPerformance {
         let tick: UInt64
-        let channel: UInt8
-        let program: UInt8
+        let order: UInt32
+        let message: MIDIMessage
     }
 
     private struct FullTrackSink: MIDITrackSink {
+        static let collectsPerformance = true
         var rawNotes: [RawNote] = []
-        var rawPrograms: [RawProgram] = []
+        var rawPerformance: [RawPerformance] = []
 
         @inline(__always)
-        mutating func appendNote(startTick: UInt64, endTick: UInt64, pitch: UInt8, velocity: UInt8, channel: UInt8) {
-            rawNotes.append(RawNote(startTick: startTick, endTick: endTick, pitch: pitch, velocity: velocity, channel: channel))
+        mutating func appendNote(startTick: UInt64, endTick: UInt64, pitch: UInt8, velocity: UInt8, channel: UInt8,
+                                 startOrder: UInt32, endOrder: UInt32, releaseVelocity: UInt8) {
+            rawNotes.append(RawNote(startTick: startTick, endTick: endTick, pitch: pitch, velocity: velocity,
+                                    channel: channel, startOrder: startOrder, endOrder: endOrder, releaseVelocity: releaseVelocity))
         }
 
         @inline(__always)
-        mutating func appendProgram(tick: UInt64, channel: UInt8, program: UInt8) {
-            rawPrograms.append(RawProgram(tick: tick, channel: channel, program: program))
+        mutating func appendPerformance(tick: UInt64, order: UInt32, message: MIDIMessage) {
+            rawPerformance.append(RawPerformance(tick: tick, order: order, message: message))
         }
     }
 
     private struct MetadataTrackSink: MIDITrackSink {
+        static let collectsPerformance = false
         @inline(__always)
-        mutating func appendNote(startTick: UInt64, endTick: UInt64, pitch: UInt8, velocity: UInt8, channel: UInt8) {}
+        mutating func appendNote(startTick: UInt64, endTick: UInt64, pitch: UInt8, velocity: UInt8, channel: UInt8,
+                                 startOrder: UInt32, endOrder: UInt32, releaseVelocity: UInt8) {}
         @inline(__always)
-        mutating func appendProgram(tick: UInt64, channel: UInt8, program: UInt8) {}
+        mutating func appendPerformance(tick: UInt64, order: UInt32, message: MIDIMessage) {}
     }
 
     /// Inline first active note per (channel, pitch) avoids per-note heap Array allocation for the 99.9% non-overlapping case.
     private struct ActiveNoteSlot {
         var startTick: UInt64
         var velocity: UInt8
-        var overflow: ArraySlice<(UInt64, UInt8)> = []
+        var startOrder: UInt32
+        var overflow: ArraySlice<(UInt64, UInt8, UInt32)> = []
     }
 
     private struct TempoMap {
@@ -271,13 +329,30 @@ public enum MIDIFileParser {
         var maxNoteEndTick: UInt64 = 0
         var noteCount = 0
         var parsedTracks = 0
+        var eventOrder: UInt32 = 0
 
         @inline(__always)
-        mutating func recordNote(startTick: UInt64, endTick: UInt64, pitch: UInt8, velocity: UInt8, channel: UInt8) {
+        mutating func nextOrder() -> UInt32 {
+            if Sink.collectsPerformance { eventOrder &+= 1 }
+            return eventOrder
+        }
+
+        @inline(__always)
+        mutating func recordPerformance(tick: UInt64, message: MIDIMessage) {
+            if Sink.collectsPerformance {
+                let order = nextOrder()
+                sink.appendPerformance(tick: tick, order: order, message: message)
+            }
+        }
+
+        @inline(__always)
+        mutating func recordNote(startTick: UInt64, endTick: UInt64, pitch: UInt8, velocity: UInt8, channel: UInt8,
+                                 startOrder: UInt32, endOrder: UInt32, releaseVelocity: UInt8 = 0) {
             noteCount += 1
             let effectiveEnd = max(endTick, startTick + 1)
             if effectiveEnd > maxNoteEndTick { maxNoteEndTick = effectiveEnd }
-            sink.appendNote(startTick: startTick, endTick: endTick, pitch: pitch, velocity: velocity, channel: channel)
+            sink.appendNote(startTick: startTick, endTick: endTick, pitch: pitch, velocity: velocity, channel: channel,
+                            startOrder: startOrder, endOrder: endOrder, releaseVelocity: releaseVelocity)
         }
     }
 
@@ -312,21 +387,22 @@ public enum MIDIFileParser {
         for r in scan.sink.rawNotes {
             let start = tempoMap.tickToSeconds(r.startTick)
             let end = tempoMap.tickToSeconds(max(r.endTick, r.startTick + 1))
-            notes.append(MIDINoteEvent(startTime: start, endTime: end, pitch: r.pitch, velocity: r.velocity, channel: r.channel))
+            notes.append(MIDINoteEvent(startTime: start, endTime: end, pitch: r.pitch, velocity: r.velocity, channel: r.channel,
+                                       startOrder: r.startOrder, endOrder: r.endOrder, releaseVelocity: r.releaseVelocity))
             if r.pitch < minP { minP = r.pitch }
             if r.pitch > maxP { maxP = r.pitch }
         }
-        notes.sort { $0.startTime != $1.startTime ? $0.startTime < $1.startTime : $0.pitch < $1.pitch }
+        notes.sort { $0.startTime != $1.startTime ? $0.startTime < $1.startTime : $0.startOrder < $1.startOrder }
 
-        let programs = scan.sink.rawPrograms
-            .map { MIDIProgramEvent(time: tempoMap.tickToSeconds($0.tick), channel: $0.channel, program: $0.program) }
-            .sorted { $0.time < $1.time }
+        let performance = scan.sink.rawPerformance.map {
+            MIDIPerformanceEvent(time: tempoMap.tickToSeconds($0.tick), order: $0.order, message: $0.message)
+        }.sorted { $0.time != $1.time ? $0.time < $1.time : $0.order < $1.order }
 
         let totalDuration = tempoMap.tickToSeconds(max(scan.maxNoteEndTick, scan.maxTick))
         if notes.isEmpty { minP = 48; maxP = 72 }
 
         return MIDIFileData(
-            notes: notes, programChanges: programs,
+            notes: notes, performance: performance,
             duration: totalDuration > 0 ? totalDuration : 0.1,
             initialBPM: tempoMap.initialBPM, hasExplicitTempo: scan.hasExplicitTempo,
             trackCount: max(scan.parsedTracks, scan.header.declaredTracks),
@@ -359,16 +435,19 @@ public enum MIDIFileParser {
         var activeNotes: [UInt16: ActiveNoteSlot] = [:]
 
         @inline(__always)
-        func closeNote(channel: UInt8, pitch: UInt8) {
+        func closeNote(channel: UInt8, pitch: UInt8, releaseVelocity: UInt8) {
             let key = (UInt16(channel) << 8) | UInt16(pitch)
             guard let dictIdx = activeNotes.index(forKey: key) else { return }
             let slot = activeNotes.values[dictIdx]
-            scan.recordNote(startTick: slot.startTick, endTick: currentTick, pitch: pitch, velocity: slot.velocity, channel: channel)
+            let endOrder = scan.nextOrder()
+            scan.recordNote(startTick: slot.startTick, endTick: currentTick, pitch: pitch, velocity: slot.velocity, channel: channel,
+                            startOrder: slot.startOrder, endOrder: endOrder, releaseVelocity: releaseVelocity)
             if slot.overflow.isEmpty {
                 activeNotes.remove(at: dictIdx)
             } else {
                 var updated = slot
-                let (nextTick, nextVel) = updated.overflow.removeFirst()
+                let (nextTick, nextVel, nextOrder) = updated.overflow.removeFirst()
+                updated.startOrder = nextOrder
                 updated.startTick = nextTick
                 updated.velocity = nextVel
                 activeNotes.values[dictIdx] = updated
@@ -384,6 +463,8 @@ public enum MIDIFileParser {
             var status = bytes[idx]
             if status >= 0x80 {
                 idx += 1
+                // Some DAW/exported SMFs carry running status across meta/SysEx. Accept
+                // the source data without discarding the remainder of the track.
                 if status < 0xF0 { runningStatus = status }
             } else {
                 guard runningStatus >= 0x80 else { break }
@@ -417,6 +498,10 @@ public enum MIDIFileParser {
                 }
             } else if status == 0xF0 || status == 0xF7 {
                 guard let len = readVLQ(bytes, at: &idx, end: end), idx + Int(len) <= end else { break }
+                if Sink.collectsPerformance, status == 0xF0,
+                   isSystemReset(bytes, start: idx, count: Int(len)) {
+                    scan.recordPerformance(tick: currentTick, message: .reset)
+                }
                 idx += Int(len)
             } else {
                 let type = status & 0xF0
@@ -424,34 +509,37 @@ public enum MIDIFileParser {
                 switch type {
                 case 0x80:
                     guard idx + 2 <= end else { idx = end; break }
-                    let pitch = bytes[idx] & 0x7F
+                    let pitch = bytes[idx] & 0x7f
+                    let velocity = bytes[idx + 1] & 0x7f
                     idx += 2
-                    closeNote(channel: channel, pitch: pitch)
+                    closeNote(channel: channel, pitch: pitch, releaseVelocity: velocity)
                 case 0x90:
                     guard idx + 2 <= end else { idx = end; break }
                     let pitch = bytes[idx] & 0x7F
                     let vel = bytes[idx + 1] & 0x7F
                     idx += 2
                     if vel == 0 {
-                        closeNote(channel: channel, pitch: pitch)
+                        closeNote(channel: channel, pitch: pitch, releaseVelocity: 0)
                     } else {
                         let key = (UInt16(channel) << 8) | UInt16(pitch)
+                        let order = scan.nextOrder()
                         if let dictIdx = activeNotes.index(forKey: key) {
-                            activeNotes.values[dictIdx].overflow.append((currentTick, vel))
+                            activeNotes.values[dictIdx].overflow.append((currentTick, vel, order))
                         } else {
-                            activeNotes[key] = ActiveNoteSlot(startTick: currentTick, velocity: vel)
+                            activeNotes[key] = ActiveNoteSlot(startTick: currentTick, velocity: vel, startOrder: order)
                         }
                     }
                 case 0xA0, 0xB0, 0xE0:
                     guard idx + 2 <= end else { idx = end; break }
+                    if Sink.collectsPerformance {
+                        scan.recordPerformance(tick: currentTick, message: MIDIMessage(status, bytes[idx] & 0x7f, bytes[idx + 1] & 0x7f))
+                    }
                     idx += 2
-                case 0xC0:
+                case 0xC0, 0xD0:
                     guard idx + 1 <= end else { idx = end; break }
-                    let program = bytes[idx] & 0x7F
-                    idx += 1
-                    scan.sink.appendProgram(tick: currentTick, channel: channel, program: program)
-                case 0xD0:
-                    guard idx + 1 <= end else { idx = end; break }
+                    if Sink.collectsPerformance {
+                        scan.recordPerformance(tick: currentTick, message: MIDIMessage(status, bytes[idx] & 0x7f))
+                    }
                     idx += 1
                 default:
                     idx = end
@@ -463,10 +551,27 @@ public enum MIDIFileParser {
         for (key, slot) in activeNotes {
             let channel = UInt8(key >> 8)
             let pitch = UInt8(key & 0xFF)
-            scan.recordNote(startTick: slot.startTick, endTick: max(currentTick, slot.startTick + 60), pitch: pitch, velocity: slot.velocity, channel: channel)
-            for (startTick, vel) in slot.overflow {
-                scan.recordNote(startTick: startTick, endTick: max(currentTick, startTick + 60), pitch: pitch, velocity: vel, channel: channel)
+            scan.recordNote(startTick: slot.startTick, endTick: max(currentTick, slot.startTick + 60), pitch: pitch,
+                            velocity: slot.velocity, channel: channel, startOrder: slot.startOrder, endOrder: .max)
+            for (startTick, vel, startOrder) in slot.overflow {
+                scan.recordNote(startTick: startTick, endTick: max(currentTick, startTick + 60), pitch: pitch,
+                                velocity: vel, channel: channel, startOrder: startOrder, endOrder: .max)
             }
+        }
+    }
+
+    /// Recognize a complete universal GM1/GM2 System On or Roland GS Reset. On macOS the DLS
+    /// synth accepts the SysEx call but does not reliably clear its state, so playback uses a
+    /// known GM baseline. Neither the index nor the score copies vendor SysEx payloads.
+    private static func isSystemReset(_ bytes: UnsafeBufferPointer<UInt8>, start: Int, count: Int) -> Bool {
+        switch count {
+        case 5:
+            bytes[start] == 0x7e && bytes[start + 1] < 0x80 && bytes[start + 2] == 0x09
+                && (bytes[start + 3] == 0x01 || bytes[start + 3] == 0x03) && bytes[start + 4] == 0xf7
+        case 10:
+            bytes[start] == 0x41 && bytes[start + 1] < 0x80
+                && bytes[(start + 2)..<(start + 10)].elementsEqual([0x42, 0x12, 0x40, 0, 0x7f, 0, 0x41, 0xf7])
+        default: false
         }
     }
 

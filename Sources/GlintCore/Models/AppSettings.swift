@@ -113,7 +113,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     }
 }
 
-// Keep the original path so existing settings, state and the search index are reused in place.
+// Keep the storage location of user settings, state and accumulated file usage.
 enum AppStorageDirectory {
     static func fileURL(named fileName: String) -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -136,8 +136,8 @@ public final class SettingsStore: @unchecked Sendable {
         resolveLibraryPaths()
     }
 
-    // Legacy configs may contain aliases, including roots that were offline at launch.
-    // Keep IDs and display names; this does not perform a settings write.
+    // Volume roots can become resolvable after mounting. Keep library IDs and names
+    // so rescans continue to associate the same user settings and usage history.
     func resolveLibraryPaths() {
         store.mutateInMemory { settings in
             for i in settings.libraries.indices {

@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		02A98842762EA98D1950AAB8 /* MusicalAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9F222D60DD52D44A5FE9875 /* MusicalAnalyzer.swift */; };
 		02CC68C7E59987B973D1F506 /* LRUCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F0C1AE91693DE254BCFFECC /* LRUCache.swift */; };
+		030FAF5215625714234340A2 /* WaveformOverviewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 808C021D86ECDCB0BEE30CEC /* WaveformOverviewTests.swift */; };
 		054EEA1C2A9F4E47E614ACEC /* TopKHeap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D567C0B659C2A4A6EE4854C /* TopKHeap.swift */; };
 		061A48836FFC5047F8385850 /* PanelGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = E724C17F755EF1F2CDFEBC7B /* PanelGeometry.swift */; };
 		0AA5E8B535762523AE8E6A70 /* OptimizationRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51B6A97B45246492ABBFB47 /* OptimizationRegressionTests.swift */; };
@@ -28,6 +29,7 @@
 		431F4399C2339ABC6526F71A /* GlintCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 00AEC3A7AD04AA54C0E55778 /* GlintCore.framework */; };
 		468BE4F14CB769399D366414 /* DirectoryScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C330E1A36822F0C8E11BC11 /* DirectoryScanner.swift */; };
 		57A66CE7C22BD410388115AA /* CreateMLComponents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = EAFE46D78D7D337E67FD5FF6 /* CreateMLComponents.framework */; };
+		57C730194E3065896812770F /* MIDIChase.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67D113C8D2666BD1C3436791 /* MIDIChase.swift */; };
 		59FF2F0F8CDC2A16F350B881 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D14219FEDC89630544A6C28 /* main.swift */; };
 		5F23BD499C0F0DDF24743A1E /* FileListViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA15734AAA74B3706D799429 /* FileListViewController.swift */; };
 		612877687548537CD2B3D156 /* TempoAdaptationPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 399DAFA4695B0268990253DC /* TempoAdaptationPolicy.swift */; };
@@ -79,6 +81,7 @@
 		CA99B1C498A68688D3F149CF /* AppIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF61DBEE691FF495F8A93F0C /* AppIdentity.swift */; };
 		CB58EFAADF2AE00DA5E41AE0 /* GlintCore.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 00AEC3A7AD04AA54C0E55778 /* GlintCore.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		CF1B795A3995A8A7D9A75F47 /* MetadataExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E017F7A727E888099B0615F /* MetadataExtractor.swift */; };
+		CF2F3B02403BA63C672D5901 /* MIDIPerformanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C91F18682B1095569A3E092 /* MIDIPerformanceTests.swift */; };
 		D37D8DCABB02FEF3C5BEB17D /* GlintCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 00AEC3A7AD04AA54C0E55778 /* GlintCore.framework */; };
 		D4D2DE8A4466B54C79174E9E /* MIDIFileParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27DBB2151B47CFDB985F6DBA /* MIDIFileParser.swift */; };
 		D95EA71EC43424657909DB86 /* SearchIndexTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14757DC968EDF0309352C45D /* SearchIndexTests.swift */; };
@@ -181,10 +184,12 @@
 		5F220621CBBB311A73945319 /* TempoAdaptationAndStretchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TempoAdaptationAndStretchTests.swift; sourceTree = "<group>"; };
 		64ACBC90F7A9C0AAA4ED0971 /* BrowserState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserState.swift; sourceTree = "<group>"; };
 		6667F20064DD53FC33ADFC34 /* SamplePanel.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SamplePanel.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		67D113C8D2666BD1C3436791 /* MIDIChase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MIDIChase.swift; sourceTree = "<group>"; };
 		6B5067BADC799703C449B565 /* AudioVoiceRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioVoiceRenderer.swift; sourceTree = "<group>"; };
 		6CE11A0A0A7C445D4B5AA9E7 /* AVFAudio.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFAudio.framework; path = System/Library/Frameworks/AVFAudio.framework; sourceTree = SDKROOT; };
 		7D22F7295087D60AE5F17763 /* FileEntry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileEntry.swift; sourceTree = "<group>"; };
 		7F0C1AE91693DE254BCFFECC /* LRUCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LRUCache.swift; sourceTree = "<group>"; };
+		808C021D86ECDCB0BEE30CEC /* WaveformOverviewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformOverviewTests.swift; sourceTree = "<group>"; };
 		872A04A5867B1BB7C8028A96 /* SimilaritySearchEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimilaritySearchEngine.swift; sourceTree = "<group>"; };
 		8A155F09C74A690703843677 /* AnalysisQueueTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnalysisQueueTests.swift; sourceTree = "<group>"; };
 		8A2A8B0D2EAB0286B7053F27 /* MultitouchBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultitouchBridge.swift; sourceTree = "<group>"; };
@@ -194,6 +199,7 @@
 		9450E127378E4BA452DC7EFE /* GlintCoreTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GlintCoreTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		9761BDFA23C5634039592A5E /* HoverPreviewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HoverPreviewController.swift; sourceTree = "<group>"; };
 		9A331140F6316679A7193694 /* WaveformView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformView.swift; sourceTree = "<group>"; };
+		9C91F18682B1095569A3E092 /* MIDIPerformanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MIDIPerformanceTests.swift; sourceTree = "<group>"; };
 		9D6D395CF8440F87D253A610 /* AudioPreviewEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPreviewEngine.swift; sourceTree = "<group>"; };
 		A0222BC15D54C7FF9D29284F /* AppSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettings.swift; sourceTree = "<group>"; };
 		A9C42943743C03678EA3ABB4 /* AudioPlaybackPCMTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlaybackPCMTests.swift; sourceTree = "<group>"; };
@@ -357,6 +363,7 @@
 				90D867CED7E26F48DEDA13C6 /* LibraryWatcherAndEdgeCaseTests.swift */,
 				D16C03017643530E8AAF879F /* MetadataAndQueryTests.swift */,
 				175A236B5F02F19688A5703D /* MIDIFileParserTests.swift */,
+				9C91F18682B1095569A3E092 /* MIDIPerformanceTests.swift */,
 				1B4B4A880F2F32C596A3D0F9 /* MIDIPreviewTimingTests.swift */,
 				F51B6A97B45246492ABBFB47 /* OptimizationRegressionTests.swift */,
 				454804B8206857AFEAF15221 /* PanelGeometryAndStateTests.swift */,
@@ -364,6 +371,7 @@
 				14757DC968EDF0309352C45D /* SearchIndexTests.swift */,
 				5F220621CBBB311A73945319 /* TempoAdaptationAndStretchTests.swift */,
 				0235517C5F3226AEA662BD90 /* UsageHistoryAndRankingTests.swift */,
+				808C021D86ECDCB0BEE30CEC /* WaveformOverviewTests.swift */,
 			);
 			path = GlintCoreTests;
 			sourceTree = "<group>";
@@ -379,6 +387,7 @@
 		8A3522F7D8C797F7090BE548 /* MIDI */ = {
 			isa = PBXGroup;
 			children = (
+				67D113C8D2666BD1C3436791 /* MIDIChase.swift */,
 				27DBB2151B47CFDB985F6DBA /* MIDIFileParser.swift */,
 				AD11A1457C4F5D67D9129FB1 /* MIDIPlaybackTimeline.swift */,
 				8FD55639C97661F53C12F885 /* MIDIPlayer.swift */,
@@ -662,6 +671,7 @@
 				A93B63015A5B650EB96EC167 /* HoverPreviewControllerTests.swift in Sources */,
 				A1E06E54776253B0612326D0 /* LibraryWatcherAndEdgeCaseTests.swift in Sources */,
 				6FEE5EB23D1433D2715CE047 /* MIDIFileParserTests.swift in Sources */,
+				CF2F3B02403BA63C672D5901 /* MIDIPerformanceTests.swift in Sources */,
 				7B75D75C6BD0DF71A0000F0F /* MIDIPreviewTimingTests.swift in Sources */,
 				2745D420BE4BE78D539B5348 /* MetadataAndQueryTests.swift in Sources */,
 				0AA5E8B535762523AE8E6A70 /* OptimizationRegressionTests.swift in Sources */,
@@ -670,6 +680,7 @@
 				D95EA71EC43424657909DB86 /* SearchIndexTests.swift in Sources */,
 				B86BEEB3C3F05CB0C32D85AD /* TempoAdaptationAndStretchTests.swift in Sources */,
 				FD08F18F68BF4E37B3B75324 /* UsageHistoryAndRankingTests.swift in Sources */,
+				030FAF5215625714234340A2 /* WaveformOverviewTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -696,6 +707,7 @@
 				02CC68C7E59987B973D1F506 /* LRUCache.swift in Sources */,
 				F4B022B50DAEDDBAEE06425C /* LibraryFolder.swift in Sources */,
 				754823E0E3FBD853AFC811CE /* LibraryManager.swift in Sources */,
+				57C730194E3065896812770F /* MIDIChase.swift in Sources */,
 				D4D2DE8A4466B54C79174E9E /* MIDIFileParser.swift in Sources */,
 				E0F21E29C48B6B394C77D42A /* MIDIPlaybackTimeline.swift in Sources */,
 				C45E51AA6D2ED3139F7C127F /* MIDIPlayer.swift in Sources */,

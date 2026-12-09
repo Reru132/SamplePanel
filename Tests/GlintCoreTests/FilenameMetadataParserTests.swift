@@ -239,16 +239,15 @@ struct FilenameMetadataParserTests {
         try await index.upsertMetadata([rootMeta])
 
         // Commit analyzed root C2 -> refines bare filename C into C2 while keeping source = .filename
-        try await index.commitMusicalAnalysis(
+        try await index.commitMusicalAnalyses([MusicalAnalysisCommitRecord(
             path: rootEntry.path,
             bpm: nil,
             bpmConfidence: nil,
             musicalKey: nil,
             rootNote: RootNote(pitchClass: 0, octave: 2, midiNote: 36),
             rootNoteConfidence: 0.96,
-            status: .notApplicable,
-            version: FileMetadataRecord.currentMusicalAnalysisVersion
-        )
+            status: .notApplicable
+        )])
         let refreshed = await index.metadata(forPath: rootEntry.path)
         #expect(refreshed?.rootNote?.pitchClass == 0)
         #expect(refreshed?.rootNote?.octave == 2)

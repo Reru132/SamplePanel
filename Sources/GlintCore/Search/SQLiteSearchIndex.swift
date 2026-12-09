@@ -1,4 +1,3 @@
-import Accelerate
 import CoreFoundation
 import Darwin
 import Foundation
@@ -71,14 +70,6 @@ public struct AnalysisProgressSummary: Equatable, Sendable {
     }
 }
 
-public struct LoadedEmbeddingMatrix: Sendable {
-    public let paths: [String]
-    public let matrix: [Float]
-    public let dimensions: Int
-
-    public var rowCount: Int { paths.count }
-}
-
 public struct EmbeddingWriteRecord: Sendable {
     public let path: String
     public let fileSize: Int64
@@ -121,7 +112,6 @@ public struct MusicalAnalysisCommitRecord: Sendable {
     public let bpmConflictNote: String?
     let rejectsAnalyzedBPM: Bool
     public let status: AnalysisStatus
-    public let version: Int
     public let updatedAt: TimeInterval
     let source: FileCacheKey?
 
@@ -136,7 +126,6 @@ public struct MusicalAnalysisCommitRecord: Sendable {
         bpmConflictNote: String? = nil,
         rejectsAnalyzedBPM: Bool = false,
         status: AnalysisStatus,
-        version: Int,
         updatedAt: TimeInterval = Date().timeIntervalSince1970,
         source: FileCacheKey? = nil
     ) {
@@ -150,7 +139,6 @@ public struct MusicalAnalysisCommitRecord: Sendable {
         self.bpmConflictNote = bpmConflictNote
         self.rejectsAnalyzedBPM = rejectsAnalyzedBPM
         self.status = status
-        self.version = version
         self.source = source
         self.updatedAt = updatedAt
     }
@@ -204,7 +192,7 @@ private struct SQLRow {
     var col: Int32 = 0
 
     @inline(__always) mutating func skip(_ n: Int32 = 1) { col += n }
-    @inline(__always) func isNull(offset: Int32 = 0) -> Bool { sqlite3_column_type(stmt, col + offset) == SQLITE_NULL }
+    @inline(__always) func isNull() -> Bool { sqlite3_column_type(stmt, col) == SQLITE_NULL }
 
     @inline(__always) mutating func text() -> String? {
         defer { col += 1 }
@@ -291,7 +279,9 @@ private struct SQLRow {
 /// Persistent SQLite + FTS5 trigram index backing sub-millisecond substring, exclusion, and metadata search,
 /// persistent audio metadata/BPM/key caches, Float16 acoustic embeddings, and D&D usage history.
 public actor SQLiteSearchIndex {
-    public static let currentSchemaVersion: Int32 = 7
+    /// Bump when the persisted search projection, cache schema or analysis output changes.
+    /// `file_usage` is user data and is not versioned with these derived tables.
+    public static let currentSchemaVersion: Int32 = 8
 
     private var db: OpaquePointer?
     private let databasePath: String
@@ -443,66 +433,26 @@ public actor SQLiteSearchIndex {
         return Int32(Self.queryInt64("PRAGMA user_version;", db: db) ?? 0)
     }
 
-    // MARK: - Schema & Migrations (v4 / v5 / v6 -> v7)
+    // MARK: - Rebuildable Index Schema
 
-    private static let updateFTSTrigger = """
-    CREATE TRIGGER files_au AFTER UPDATE ON files
-    WHEN new.id IS NOT old.id OR new.search_text IS NOT old.search_text BEGIN
-        INSERT INTO files_fts(files_fts, rowid, search_text) VALUES ('delete', old.id, old.search_text);
-        INSERT INTO files_fts(rowid, search_text) VALUES (new.id, new.search_text);
-    END
-    """
-
-    private static let v7IndexStatements = [
-        "DROP INDEX IF EXISTS idx_files_parent_path;",
-        "DROP INDEX IF EXISTS idx_files_library_id;",
-        "DROP INDEX IF EXISTS idx_files_category;",
-        "DROP INDEX IF EXISTS idx_meta_sr;",
-        "DROP INDEX IF EXISTS idx_meta_channels;",
-        "DROP INDEX IF EXISTS idx_meta_musical_status;",
-        "DROP INDEX IF EXISTS idx_embed_ver_status;",
-        "DROP INDEX IF EXISTS idx_usage_count;",
-        "DROP INDEX IF EXISTS idx_meta_bpm;",
-        "DROP INDEX IF EXISTS idx_meta_key;",
-        "DROP INDEX IF EXISTS idx_meta_root_note;",
-        "DROP INDEX IF EXISTS idx_meta_duration;",
-        "CREATE INDEX IF NOT EXISTS idx_files_progress ON files(library_id, category, mus_state, feat_state, meta_ok);",
-        "CREATE INDEX IF NOT EXISTS idx_files_meta_pending ON files(library_id, id) WHERE category IN ('audio', 'midi', 'impulseResponse') AND meta_ok = 0;",
-        "CREATE INDEX IF NOT EXISTS idx_files_audio_pending ON files(library_id, id) WHERE category IN ('audio', 'impulseResponse') AND (feat_state = 0 OR (category = 'audio' AND meta_ok = 1 AND mus_state = 0));",
-        "CREATE INDEX IF NOT EXISTS idx_meta_bpm ON file_metadata(bpm) WHERE bpm IS NOT NULL;",
-        "CREATE INDEX IF NOT EXISTS idx_meta_key ON file_metadata(key_tonic, key_mode) WHERE key_tonic IS NOT NULL AND key_mode IS NOT NULL;",
-        "CREATE INDEX IF NOT EXISTS idx_meta_root_note ON file_metadata(root_note_pc) WHERE root_note_pc IS NOT NULL;",
-        "CREATE INDEX IF NOT EXISTS idx_meta_duration ON file_metadata(duration) WHERE duration IS NOT NULL;"
-    ]
-
-    private static func hasColumn(_ column: String, in table: String, db: OpaquePointer) -> Bool {
-        (try? withStatement("PRAGMA table_info(\(table));", db: db) { stmt in
-            var found = false
-            try stepRows(stmt, db: db) { raw in
-                var r = SQLRow(stmt: raw); r.skip(1)
-                if r.text() == column { found = true }
+    private static func cacheSchemaVersion(db: OpaquePointer) throws -> Int32 {
+        try withStatement("PRAGMA user_version;", db: db) { stmt in
+            guard sqlite3_step(stmt) == SQLITE_ROW else {
+                throw SearchIndexError.stepFailed(String(cString: sqlite3_errmsg(db)))
             }
-            return found
-        }) ?? false
-    }
-
-    private static func normalizeIndexedText(db: OpaquePointer) throws {
-        let name = "glint_normalize_search"
-        let registered = sqlite3_create_function_v2(db, name, 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { context, _, values in
-            guard let context, let input = values?[0], let text = sqlite3_value_text(input) else { return }
-            let normalized = SearchQuery.normalizeSearchText(String(cString: text))
-            sqlite3_result_text(context, normalized, -1, SQLITE_TRANSIENT)
-        }, nil, nil, nil)
-        guard registered == SQLITE_OK else { throw SearchIndexError.prepareFailed(String(cString: sqlite3_errmsg(db))) }
-        defer { sqlite3_create_function_v2(db, name, 1, SQLITE_UTF8, nil, nil, nil, nil, nil) }
-        try execSQL("UPDATE files SET search_text = \(name)(search_text) WHERE search_text IS NOT \(name)(search_text);", db: db)
+            let version = sqlite3_column_int(stmt, 0)
+            guard version <= currentSchemaVersion else {
+                throw SearchIndexError.openFailed("Index was created by a newer app version")
+            }
+            return version
+        }
     }
 
     private static func bootstrapSchema(db: OpaquePointer) throws {
-        // Configure busy_timeout FIRST so `PRAGMA journal_mode = WAL` waits instead of throwing instant SQLITE_BUSY
-        // if a prior connection is still finishing a write transaction or closing/checkpointing WAL.
+        // Version/read errors must not turn into an empty index. Inspect before changing the journal mode.
+        try execSQL("PRAGMA busy_timeout = 5000;", db: db)
+        let existingVersion = try cacheSchemaVersion(db: db)
         for sql in [
-            "PRAGMA busy_timeout = 5000;",
             "PRAGMA journal_mode = WAL;",
             "PRAGMA synchronous = NORMAL;",
             "PRAGMA temp_store = MEMORY;",
@@ -513,51 +463,11 @@ public actor SQLiteSearchIndex {
             try execSQL(sql, db: db)
         }
 
-        let existingVersion = Int32(queryInt64("PRAGMA user_version;", db: db) ?? 0)
-        guard existingVersion <= currentSchemaVersion else {
-            throw SearchIndexError.openFailed("Index was created by a newer app version")
-        }
+        guard existingVersion != currentSchemaVersion else { return }
 
-        if existingVersion >= 4 {
-            if existingVersion < currentSchemaVersion {
-                try withTransaction(db: db) {
-                    let lockedVersion = Int32(queryInt64("PRAGMA user_version;", db: db) ?? 0)
-                    if lockedVersion == 4 && !hasColumn("midi_preview_bpm", in: "file_metadata", db: db) {
-                        try execSQL("ALTER TABLE file_metadata ADD COLUMN midi_preview_bpm REAL;", db: db)
-                    }
-                    if lockedVersion < 6 {
-                        try execSQL("DROP TRIGGER IF EXISTS files_au;", db: db)
-                        try execSQL(updateFTSTrigger, db: db)
-                        try normalizeIndexedText(db: db)
-                    }
-                    if lockedVersion < 7 {
-                        for col in ["meta_ok", "feat_state", "mus_state"] where !hasColumn(col, in: "files", db: db) {
-                            try execSQL("ALTER TABLE files ADD COLUMN \(col) INTEGER NOT NULL DEFAULT 0;", db: db)
-                        }
-                        try refreshAllAnalysisFlags(db: db)
-                        for sql in v7IndexStatements { try execSQL(sql, db: db) }
-                        try execSQL("ANALYZE;", db: db)
-                    }
-                    try execSQL("PRAGMA user_version = \(currentSchemaVersion);", db: db)
-                }
-            }
-            // If maintenance fails, flags roll back with the rows they describe. A healthy DB needs no write lock.
-            try withTransaction(db: db, mode: "DEFERRED") {
-                let purged = try purgeStaleEmbeddingsIfNeeded(db: db)
-                let migrated = try migrateStaleBPMCacheIfNeeded(db: db)
-                if purged || migrated {
-                    try refreshAllAnalysisFlags(db: db)
-                } else {
-                    try queueStaleMusicalAnalysis(db: db)
-                }
-            }
-            return
-        }
-
+        // Do not migrate old search rows or delete the database file: file_usage is irreplaceable.
+        // Recreate only the named derived tables. SQLite also removes their attached triggers/indexes.
         let rebuildStatements = [
-            "DROP TRIGGER IF EXISTS files_ai;",
-            "DROP TRIGGER IF EXISTS files_ad;",
-            "DROP TRIGGER IF EXISTS files_au;",
             "DROP TABLE IF EXISTS files_fts;",
             "DROP TABLE IF EXISTS files;",
             "DROP TABLE IF EXISTS file_metadata;",
@@ -598,13 +508,18 @@ public actor SQLiteSearchIndex {
                 INSERT INTO files_fts(files_fts, rowid, search_text) VALUES ('delete', old.id, old.search_text);
             END;
             """,
-            updateFTSTrigger,
+            """
+            CREATE TRIGGER files_au AFTER UPDATE ON files
+            WHEN new.id IS NOT old.id OR new.search_text IS NOT old.search_text BEGIN
+                INSERT INTO files_fts(files_fts, rowid, search_text) VALUES ('delete', old.id, old.search_text);
+                INSERT INTO files_fts(rowid, search_text) VALUES (new.id, new.search_text);
+            END;
+            """,
             """
             CREATE TABLE file_metadata (
                 path TEXT PRIMARY KEY,
                 file_size INTEGER NOT NULL,
                 mtime REAL NOT NULL,
-                metadata_version INTEGER NOT NULL DEFAULT 2,
                 duration REAL,
                 sample_rate REAL,
                 bit_depth INTEGER,
@@ -633,7 +548,6 @@ public actor SQLiteSearchIndex {
                 root_note_source TEXT NOT NULL DEFAULT 'none',
                 root_note_confidence REAL,
                 musical_analysis_status TEXT NOT NULL DEFAULT 'pending',
-                musical_analysis_version INTEGER NOT NULL DEFAULT 0,
                 updated_at REAL NOT NULL DEFAULT 0,
                 midi_preview_bpm REAL
             );
@@ -665,160 +579,66 @@ public actor SQLiteSearchIndex {
                 mtime REAL NOT NULL DEFAULT 0
             );
             """,
-            "CREATE INDEX IF NOT EXISTS idx_usage_last_used ON file_usage(last_used_at DESC);"
-        ] + v7IndexStatements + [
-            "PRAGMA user_version = \(currentSchemaVersion);"
+            "CREATE INDEX IF NOT EXISTS idx_usage_last_used ON file_usage(last_used_at DESC);",
+            "CREATE INDEX idx_files_progress ON files(library_id, category, mus_state, feat_state, meta_ok);",
+            "CREATE INDEX idx_files_meta_pending ON files(library_id, id) WHERE category IN ('audio', 'midi', 'impulseResponse') AND meta_ok = 0;",
+            "CREATE INDEX idx_files_audio_pending ON files(library_id, id) WHERE category IN ('audio', 'impulseResponse') AND (feat_state = 0 OR (category = 'audio' AND meta_ok = 1 AND mus_state = 0));",
+            "CREATE INDEX idx_meta_bpm ON file_metadata(bpm) WHERE bpm IS NOT NULL;",
+            "CREATE INDEX idx_meta_key ON file_metadata(key_tonic, key_mode) WHERE key_tonic IS NOT NULL AND key_mode IS NOT NULL;",
+            "CREATE INDEX idx_meta_root_note ON file_metadata(root_note_pc) WHERE root_note_pc IS NOT NULL;",
+            "CREATE INDEX idx_meta_duration ON file_metadata(duration) WHERE duration IS NOT NULL;"
         ]
-
         try withTransaction(db: db) {
+            // Another instance may have rebuilt while we waited for the write lock.
+            guard try cacheSchemaVersion(db: db) != currentSchemaVersion else { return }
             for sql in rebuildStatements { try execSQL(sql, db: db) }
+            try execSQL("PRAGMA user_version = \(currentSchemaVersion);", db: db)
         }
-    }
-
-    @discardableResult
-    private static func purgeStaleEmbeddingsIfNeeded(db: OpaquePointer) throws -> Bool {
-        let currentVer = Int64(FileMetadataRecord.currentEmbeddingModelVersion)
-        guard queryInt64("SELECT 1 FROM audio_embeddings WHERE model_version != ? LIMIT 1;", db: db, bind: { $0.int64(currentVer) }) != nil else {
-            return false
-        }
-        try withStatement("DELETE FROM audio_embeddings WHERE model_version != ?;", db: db) { stmt in
-            var b = SQLBinder(stmt: stmt); b.int64(currentVer)
-            try stepDone(stmt, db: db)
-        }
-        return true
-    }
-
-    @discardableResult
-    private static func migrateStaleBPMCacheIfNeeded(db: OpaquePointer) throws -> Bool {
-        let bpmVersion: Int64 = 3 // Historical v2 → v3 only; later generations never pre-clear BPM.
-        let rootVersion: Int64 = 2 // lower bound of the historical v2 → v3 BPM migration
-        let stale = "musical_analysis_status = 'done' AND musical_analysis_version < ?"
-        let authoritative = """
-        musical_analysis_version >= ? AND bpm IS NOT NULL AND (bpm_source IN ('embedded', 'midi')
-        OR (bpm_source = 'filename' AND bpm_confidence >= \(AnalysisAuthority.authoritativeFilenameBPMConfidence)))
-        """
-        guard queryInt64("SELECT 1 FROM file_metadata WHERE \(stale) AND ((\(authoritative)) OR bpm_source = 'analyzed') LIMIT 1;",
-                         db: db, bind: { $0.int64(bpmVersion); $0.int64(rootVersion) }) != nil else { return false }
-        try withStatement("UPDATE file_metadata SET musical_analysis_version = ? WHERE \(stale) AND (\(authoritative));", db: db) { stmt in
-            var b = SQLBinder(stmt: stmt); b.int64(bpmVersion); b.int64(bpmVersion); b.int64(rootVersion)
-            try stepDone(stmt, db: db)
-        }
-        try withStatement("""
-            UPDATE file_metadata SET bpm = NULL, bpm_source = 'none', bpm_confidence = NULL, bpm_conflict_note = NULL
-            WHERE \(stale) AND bpm_source = 'analyzed';
-            """, db: db) { stmt in
-            var b = SQLBinder(stmt: stmt); b.int64(bpmVersion)
-            try stepDone(stmt, db: db)
-        }
-        return true
-    }
-
-    /// Reopen just the stale musical jobs, leaving their searchable values in place
-    /// until a fresh commit. Mirror the duration/source gates in AnalysisAuthority.
-    private static func queueStaleMusicalAnalysis(db: OpaquePointer) throws {
-        let minRoot = AnalysisAuthority.minRootNoteDuration, minKey = AnalysisAuthority.minMusicalAnalysisDuration
-        let needsKey = """
-        m.musical_analysis_version < \(FileMetadataRecord.currentKeyAnalysisVersion)
-        AND (m.key_tonic IS NULL OR COALESCE(m.key_mode, '') NOT IN ('major', 'minor')
-          OR (m.key_source NOT IN ('embedded', 'midi') AND (m.key_source != 'filename'
-            OR COALESCE(m.key_confidence, 0) < \(AnalysisAuthority.authoritativeFilenameKeyConfidence))))
-        """
-        let needsBPM = """
-        m.musical_analysis_version < \(FileMetadataRecord.bpmAnalysisVersion)
-        AND (m.bpm IS NULL OR (m.bpm_source NOT IN ('embedded', 'midi') AND (m.bpm_source != 'filename'
-            OR COALESCE(m.bpm_confidence, 0) < \(AnalysisAuthority.authoritativeFilenameBPMConfidence))))
-        """
-        let stale = """
-        f.category = 'audio' AND f.meta_ok = 1 AND f.mus_state IN (1, 3)
-        AND EXISTS (
-            SELECT 1 FROM file_metadata m WHERE m.path = f.path
-                AND (
-                    (m.musical_analysis_status = 'done' AND (m.duration IS NULL OR m.duration >= \(minKey))
-                        AND ((\(needsKey)) OR (\(needsBPM))))
-                    OR (m.musical_analysis_status IN ('done', 'notApplicable') AND m.musical_analysis_version > 0
-                        AND m.musical_analysis_version < \(FileMetadataRecord.rootAnalysisVersion)
-                        AND m.duration >= \(minRoot) AND m.duration < \(minKey) AND m.key_tonic IS NULL
-                        AND NOT (m.root_note_pc IS NOT NULL AND (m.root_note_source IN ('embedded', 'midi')
-                            OR (m.root_note_source = 'filename' AND m.root_note_octave IS NOT NULL))))
-                )
-        )
-        """
-        let needsRefresh = try withStatement("SELECT 1 FROM files f WHERE \(stale) LIMIT 1;", db: db) { stmt in
-            switch sqlite3_step(stmt) {
-            case SQLITE_ROW: return true
-            case SQLITE_DONE: return false
-            default: throw SearchIndexError.stepFailed(String(cString: sqlite3_errmsg(db)))
-            }
-        }
-        if needsRefresh { try execSQL("UPDATE files AS f SET mus_state = 0 WHERE \(stale);", db: db) }
     }
 
     // MARK: - Materialized Analysis State Sync (Single Source of Truth in Swift `AnalysisAuthority`)
 
-    private static let flagJoinColumns = """
-    f.path, f.category, f.file_size, f.mtime, f.meta_ok, f.feat_state, f.mus_state,
-    \(metadataColumnsOnly),
-    e.file_size, e.mtime, e.model_version, e.dimensions, length(e.vector), e.status, e.updated_at
-    """
-
-    private static let flagJoinTables = """
-    FROM files f
-    LEFT JOIN file_metadata m ON m.path = f.path
-    LEFT JOIN audio_embeddings e ON e.path = f.path
-    """
+    // Only queue status and file identity are needed here, not decoded tags or a waveform/feature blob.
+    private static let selectFlagsSQL = """
+        SELECT f.category, f.file_size, f.mtime, f.meta_ok, f.feat_state, f.mus_state,
+            m.musical_analysis_status,
+            e.file_size, e.mtime, e.model_version, e.dimensions, length(e.vector), e.status, e.updated_at
+        FROM files f
+        \(fileMetadataJoin)
+        LEFT JOIN audio_embeddings e ON e.path = f.path
+        WHERE f.path = ?;
+        """
 
     private static let updateFlagsSQL = "UPDATE files SET meta_ok = ?, feat_state = ?, mus_state = ? WHERE path = ?;"
 
-    private static func decodeAndComputeFlags(stmt: OpaquePointer) -> (path: String, cur: AnalysisFlags, next: AnalysisFlags) {
+    private static func decodeAndComputeFlags(stmt: OpaquePointer) -> (cur: AnalysisFlags, next: AnalysisFlags) {
         var r = SQLRow(stmt: stmt)
-        let path = r.requiredText()
         let category = r.category()
         let fileSize = r.int64()
         let mtime = r.double()
         let cur = AnalysisFlags(metaOK: r.int32(), featState: r.int32(), musState: r.int32())
-        let meta = decodeMetadata(&r, path: path)
-        let emb: ExistingEmbeddingMeta?
-        if r.isNull() {
-            r.skip(7)
-            emb = nil
-        } else {
-            emb = ExistingEmbeddingMeta(
-                fileSize: r.int64(), mtime: r.double(), modelVersion: r.int(),
-                dimensions: r.int(), vectorByteLength: r.int(), status: r.analysisStatus(), updatedAt: r.double()
-            )
-        }
-        let next = AnalysisAuthority.computeFlags(category: category, fileSize: fileSize, mtime: mtime, metadata: meta, embedding: emb)
-        return (path, cur, next)
-    }
-
-    private static func refreshAllAnalysisFlags(db: OpaquePointer) throws {
-        var updates: [(path: String, flags: AnalysisFlags)] = []
-        try withStatement("SELECT \(flagJoinColumns) \(flagJoinTables);", db: db) { stmt in
-            try stepRows(stmt, db: db) { row in
-                let d = decodeAndComputeFlags(stmt: row)
-                updates.append((d.path, d.next))
-            }
-        }
-        guard !updates.isEmpty else { return }
-        try withStatement(updateFlagsSQL, db: db) { stmt in
-            for u in updates {
-                sqlite3_reset(stmt)
-                var b = SQLBinder(stmt: stmt)
-                b.int32(u.flags.metaOK); b.int32(u.flags.featState); b.int32(u.flags.musState); b.text(u.path)
-                try stepDone(stmt, db: db)
-            }
-        }
+        let hasMetadata = !r.isNull()
+        let status = r.analysisStatus()
+        let emb: ExistingEmbeddingMeta? = r.isNull() ? nil : ExistingEmbeddingMeta(
+            fileSize: r.int64(), mtime: r.double(), modelVersion: r.int(),
+            dimensions: r.int(), vectorByteLength: r.int(), status: r.analysisStatus(), updatedAt: r.double())
+        let next = AnalysisAuthority.computeFlags(category: category, fileSize: fileSize, mtime: mtime,
+                                                  metadataStatus: hasMetadata ? status : nil, embedding: emb)
+        return (cur, next)
     }
 
     private func refreshAnalysisFlags(paths: [String], db: OpaquePointer) throws {
         guard !paths.isEmpty else { return }
-        let selectSQL = "SELECT \(Self.flagJoinColumns) \(Self.flagJoinTables) WHERE f.path = ?;"
-        try withCachedStatement(selectSQL) { readStmt in
+        try withCachedStatement(Self.selectFlagsSQL) { readStmt in
             try withCachedStatement(Self.updateFlagsSQL) { writeStmt in
                 for p in paths {
                     sqlite3_reset(readStmt)
                     var rb = SQLBinder(stmt: readStmt); rb.text(p)
-                    guard sqlite3_step(readStmt) == SQLITE_ROW else { continue }
+                    switch sqlite3_step(readStmt) {
+                    case SQLITE_ROW: break
+                    case SQLITE_DONE: continue
+                    default: throw SearchIndexError.stepFailed(String(cString: sqlite3_errmsg(db)))
+                    }
                     let d = Self.decodeAndComputeFlags(stmt: readStmt)
                     guard d.next != d.cur else { continue }
                     sqlite3_reset(writeStmt)
@@ -1391,20 +1211,20 @@ public actor SQLiteSearchIndex {
 
     private static let upsertMetadataSQL = """
     INSERT OR REPLACE INTO file_metadata (
-        path, file_size, mtime, metadata_version,
+        path, file_size, mtime,
         duration, sample_rate, bit_depth, channels, format_label, bit_rate,
         note_count, track_count, time_signature,
         title, artist, album, genre, comment,
         bpm, bpm_source, bpm_confidence, bpm_conflict_note,
         key_tonic, key_mode, key_source, key_confidence,
         root_note_pc, root_note_octave, root_note_midi, root_note_source, root_note_confidence,
-        musical_analysis_status, musical_analysis_version, updated_at, midi_preview_bpm
-    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);
+        musical_analysis_status, updated_at, midi_preview_bpm
+    ) VALUES (\(placeholders(Int(metadataColumnCount) + 1)));
     """
 
     private static func bindMetadataRecord(_ r: FileMetadataRecord, to stmt: OpaquePointer) {
         var b = SQLBinder(stmt: stmt)
-        b.text(r.path); b.int64(r.fileSize); b.double(r.mtime); b.int(r.metadataVersion)
+        b.text(r.path); b.int64(r.fileSize); b.double(r.mtime)
         b.double(r.duration); b.double(r.sampleRate); b.int(r.bitDepth); b.int(r.channels)
         b.text(r.formatLabel); b.int(r.bitRate); b.int(r.noteCount); b.int(r.trackCount)
         b.text(r.timeSignature); b.text(r.title); b.text(r.artist); b.text(r.album)
@@ -1413,7 +1233,7 @@ public actor SQLiteSearchIndex {
         b.int(r.musicalKey?.tonic); b.text(r.musicalKey?.mode.rawValue); b.text(r.keySource.rawValue); b.double(r.keyConfidence)
         b.int(r.rootNote?.pitchClass); b.int(r.rootNote?.octave); b.int(r.rootNote?.midiNote)
         b.text(r.rootNoteSource.rawValue); b.double(r.rootNoteConfidence)
-        b.text(r.musicalAnalysisStatus.rawValue); b.int(r.musicalAnalysisVersion); b.double(r.updatedAt); b.double(r.midiPreviewBPM)
+        b.text(r.musicalAnalysisStatus.rawValue); b.double(r.updatedAt); b.double(r.midiPreviewBPM)
     }
 
     public func upsertMetadata(_ records: [FileMetadataRecord]) throws {
@@ -1454,29 +1274,6 @@ public actor SQLiteSearchIndex {
         }
     }
 
-    public func commitMusicalAnalysis(
-        path: String,
-        bpm: Double?,
-        bpmConfidence: Double?,
-        musicalKey: MusicalKey?,
-        keyConfidence: Double? = nil,
-        rootNote: RootNote?,
-        rootNoteConfidence: Double? = nil,
-        bpmConflictNote: String? = nil,
-        status: AnalysisStatus,
-        version: Int,
-        updatedAt: TimeInterval = Date().timeIntervalSince1970
-    ) throws {
-        try commitMusicalAnalyses([
-            MusicalAnalysisCommitRecord(
-                path: path, bpm: bpm, bpmConfidence: bpmConfidence,
-                musicalKey: musicalKey, keyConfidence: keyConfidence,
-                rootNote: rootNote, rootNoteConfidence: rootNoteConfidence,
-                bpmConflictNote: bpmConflictNote, status: status, version: version, updatedAt: updatedAt
-            )
-        ])
-    }
-
     public func commitMusicalAnalyses(_ records: [MusicalAnalysisCommitRecord]) throws {
         try commitAudioAnalysis(embeddings: [], musical: records)
     }
@@ -1504,7 +1301,7 @@ public actor SQLiteSearchIndex {
             bpm = ?, bpm_source = ?, bpm_confidence = ?, bpm_conflict_note = ?,
             key_tonic = ?, key_mode = ?, key_source = ?, key_confidence = ?,
             root_note_pc = ?, root_note_octave = ?, root_note_midi = ?, root_note_source = ?, root_note_confidence = ?,
-            musical_analysis_status = ?, musical_analysis_version = ?, updated_at = ?
+            musical_analysis_status = ?, updated_at = ?
         WHERE path = ?;
         """
         try withCachedStatement(readMetaSQL) { readStmt in
@@ -1524,7 +1321,7 @@ public actor SQLiteSearchIndex {
                     wb.int(merged.musicalKey?.tonic); wb.text(merged.musicalKey?.mode.rawValue); wb.text(merged.keySource.rawValue); wb.double(merged.keyConfidence)
                     wb.int(merged.rootNote?.pitchClass); wb.int(merged.rootNote?.octave); wb.int(merged.rootNote?.midiNote)
                     wb.text(merged.rootNoteSource.rawValue); wb.double(merged.rootNoteConfidence)
-                    wb.text(merged.musicalAnalysisStatus.rawValue); wb.int(merged.musicalAnalysisVersion); wb.double(merged.updatedAt)
+                    wb.text(merged.musicalAnalysisStatus.rawValue); wb.double(merged.updatedAt)
                     wb.text(stdPath)
                     try Self.stepDone(writeStmt, db: db)
                 }
@@ -1696,6 +1493,7 @@ public actor SQLiteSearchIndex {
         try withCachedStatement(readEmbSQL) { readStmt in
             try withCachedStatement(writeEmbSQL) { writeStmt in
                 for r in records {
+                    guard r.modelVersion == FileMetadataRecord.currentEmbeddingModelVersion else { continue }
                     let stdPath = (r.path as NSString).standardizingPath
                     if try hasConflictingFileSignature(path: stdPath, fileSize: r.fileSize, mtime: r.mtime) { continue }
                     sqlite3_reset(readStmt)
@@ -1725,15 +1523,12 @@ public actor SQLiteSearchIndex {
         return changed
     }
 
-    public func embeddingVectorRecord(
-        forPath path: String,
-        expectedModelVersion: Int = FileMetadataRecord.currentEmbeddingModelVersion
-    ) -> (data: Data, dimensions: Int, fileSize: Int64, mtime: TimeInterval, modelVersion: Int)? {
+    public func embeddingVectorRecord(forPath path: String) -> (data: Data, dimensions: Int, fileSize: Int64, mtime: TimeInterval, modelVersion: Int)? {
         guard db != nil else { return nil }
         let std = (path as NSString).standardizingPath
         let sql = "SELECT vector, dimensions, file_size, mtime, model_version FROM audio_embeddings WHERE path = ? AND model_version = ? AND status = 'done' LIMIT 1;"
         return try? withCachedStatement(sql) { stmt in
-            var b = SQLBinder(stmt: stmt); b.text(std); b.int(expectedModelVersion)
+            var b = SQLBinder(stmt: stmt); b.text(std); b.int(FileMetadataRecord.currentEmbeddingModelVersion)
             guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
             let byteLen = Int(sqlite3_column_bytes(stmt, 0))
             guard byteLen > 0, let rawPtr = sqlite3_column_blob(stmt, 0) else { return nil }
@@ -1742,19 +1537,19 @@ public actor SQLiteSearchIndex {
         }
     }
 
-    public func embeddingStatus(forPath path: String, expectedModelVersion: Int = FileMetadataRecord.currentEmbeddingModelVersion) -> AnalysisStatus {
-        embeddingStatus(path: (path as NSString).standardizingPath, modelVersion: expectedModelVersion)
+    public func embeddingStatus(forPath path: String) -> AnalysisStatus {
+        embeddingStatus(path: (path as NSString).standardizingPath)
     }
 
     func embeddingStatus(for entry: FileEntry) -> AnalysisStatus {
-        embeddingStatus(path: entry.path, modelVersion: FileMetadataRecord.currentEmbeddingModelVersion, entry: entry)
+        embeddingStatus(path: entry.path, entry: entry)
     }
 
-    private func embeddingStatus(path: String, modelVersion: Int, entry: FileEntry? = nil) -> AnalysisStatus {
+    private func embeddingStatus(path: String, entry: FileEntry? = nil) -> AnalysisStatus {
         guard db != nil else { return .pending }
         let sql = "SELECT file_size, mtime, model_version, dimensions, length(vector), status, updated_at FROM audio_embeddings WHERE path = ? AND model_version = ?;"
         let status: AnalysisStatus? = try? withCachedStatement(sql) { stmt -> AnalysisStatus in
-            var b = SQLBinder(stmt: stmt); b.text(path); b.int(modelVersion)
+            var b = SQLBinder(stmt: stmt); b.text(path); b.int(FileMetadataRecord.currentEmbeddingModelVersion)
             guard sqlite3_step(stmt) == SQLITE_ROW else { return .pending }
             var r = SQLRow(stmt: stmt)
             let meta = ExistingEmbeddingMeta(
@@ -1833,21 +1628,21 @@ public actor SQLiteSearchIndex {
         return (ids, total)
     }
 
-    private static func embeddingScanSQL(libraryCount: Int, folderPrefix: String?, selectCol: String) -> String {
+    private static func embeddingScanSQL(libraryCount: Int, folderPrefix: String?) -> String {
         let ph = placeholders(libraryCount)
         var whereClauses = ["f.library_id IN (\(ph))", "e.model_version = ?", "e.status = 'done'", "e.dimensions = ?"]
         if folderPrefix != nil { whereClauses.append("(f.path >= ? AND f.path < ?)") }
         let fromClause = folderPrefix == nil
             ? "FROM audio_embeddings e CROSS JOIN files f ON f.path = e.path AND f.file_size = e.file_size AND abs(f.mtime - e.mtime) < 0.001"
             : "FROM files f CROSS JOIN audio_embeddings e ON e.path = f.path AND e.file_size = f.file_size AND abs(e.mtime - f.mtime) < 0.001"
-        return "SELECT \(selectCol), e.vector \(fromClause) WHERE \(whereClauses.joined(separator: " AND "));"
+        return "SELECT f.id, e.vector \(fromClause) WHERE \(whereClauses.joined(separator: " AND "));"
     }
 
     private static func bindEmbeddingScan(
-        _ b: inout SQLBinder, libraryIDs: Set<UUID>, modelVersion: Int, dimensions: Int, folderPrefix: String?
+        _ b: inout SQLBinder, libraryIDs: Set<UUID>, dimensions: Int, folderPrefix: String?
     ) {
         for id in libraryIDs { b.text(id.uuidString) }
-        b.int(modelVersion); b.int(dimensions)
+        b.int(FileMetadataRecord.currentEmbeddingModelVersion); b.int(dimensions)
         if let folderPrefix {
             let range = prefixRange(for: folderPrefix)
             b.text(range.low); b.text(range.high)
@@ -1866,7 +1661,7 @@ public actor SQLiteSearchIndex {
         let gen = currentSimilarityGeneration()
         let totalAudio = audioFileCount(activeLibraryIDs: scope.libraryIDs, folderPrefix: scope.folder)
         let expectedRows = countAudioFiles(activeLibraryIDs: scope.libraryIDs, folderPrefix: scope.folder, extraWhere: " AND feat_state = 1")
-        let sql = Self.embeddingScanSQL(libraryCount: scope.libraryIDs.count, folderPrefix: scope.folder, selectCol: "f.id")
+        let sql = Self.embeddingScanSQL(libraryCount: scope.libraryIDs.count, folderPrefix: scope.folder)
         let dims = scope.dimensions
         let expectedByteLen = dims * MemoryLayout<UInt16>.stride
 
@@ -1879,7 +1674,7 @@ public actor SQLiteSearchIndex {
 
         try Self.withStatement(sql, db: db) { stmt in
             var b = SQLBinder(stmt: stmt)
-            Self.bindEmbeddingScan(&b, libraryIDs: scope.libraryIDs, modelVersion: FileMetadataRecord.currentEmbeddingModelVersion, dimensions: dims, folderPrefix: scope.folder)
+            Self.bindEmbeddingScan(&b, libraryIDs: scope.libraryIDs, dimensions: dims, folderPrefix: scope.folder)
             try Self.stepRows(stmt, db: db) { row in
                 if rowCount & 1023 == 0 { try Task.checkCancellation() }
                 let byteLen = Int(sqlite3_column_bytes(row, 1))
@@ -1903,45 +1698,6 @@ public actor SQLiteSearchIndex {
         // Inflate norm bound slightly (+5%) to cover binary16 accumulation rounding during normSq.
         let maxRowNorm: Float = maxNormSq.isFinite ? sqrt(maxNormSq * 1.05) : .infinity
         return (CompactSimilaritySnapshot(scope: scope, fileIDs: ids, float16Matrix: flat, dimensions: dims, totalAudio: totalAudio, maxRowNorm: maxRowNorm), gen)
-    }
-
-    /// Public API returning `(paths, Float32 matrix)` for direct callers/tests.
-    public func loadActiveEmbeddingMatrix(
-        activeLibraryIDs: Set<UUID>,
-        expectedDimensions: Int,
-        modelVersion: Int = FileMetadataRecord.currentEmbeddingModelVersion,
-        folderPrefix: String? = nil
-    ) -> LoadedEmbeddingMatrix {
-        guard let db, expectedDimensions > 0, !activeLibraryIDs.isEmpty else {
-            return LoadedEmbeddingMatrix(paths: [], matrix: [], dimensions: expectedDimensions)
-        }
-        let sql = Self.embeddingScanSQL(libraryCount: activeLibraryIDs.count, folderPrefix: folderPrefix, selectCol: "e.path")
-        let expectedByteLen = expectedDimensions * MemoryLayout<UInt16>.stride
-        var paths: [String] = []
-        var flat16: [UInt16] = []
-        _ = try? Self.withStatement(sql, db: db) { stmt in
-            var b = SQLBinder(stmt: stmt)
-            Self.bindEmbeddingScan(&b, libraryIDs: activeLibraryIDs, modelVersion: modelVersion, dimensions: expectedDimensions, folderPrefix: folderPrefix)
-            try Self.stepRows(stmt, db: db) { row in
-                guard Int(sqlite3_column_bytes(row, 1)) == expectedByteLen,
-                      let rawPtr = sqlite3_column_blob(row, 1), let cPath = sqlite3_column_text(row, 0) else { return }
-                paths.append(String(cString: cPath))
-                let offset = flat16.count
-                flat16.append(contentsOf: repeatElement(0, count: expectedDimensions))
-                _ = flat16.withUnsafeMutableBufferPointer { memcpy($0.baseAddress!.advanced(by: offset), rawPtr, expectedByteLen) }
-            }
-        }
-        let rowCount = paths.count
-        guard rowCount > 0 else { return LoadedEmbeddingMatrix(paths: [], matrix: [], dimensions: expectedDimensions) }
-        var flat32 = [Float](unsafeUninitializedCapacity: rowCount * expectedDimensions) { _, c in c = rowCount * expectedDimensions }
-        flat16.withUnsafeBufferPointer { src in
-            flat32.withUnsafeMutableBufferPointer { dst in
-                var sV = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: src.baseAddress!), height: vImagePixelCount(rowCount), width: vImagePixelCount(expectedDimensions), rowBytes: expectedByteLen)
-                var dV = vImage_Buffer(data: dst.baseAddress!, height: vImagePixelCount(rowCount), width: vImagePixelCount(expectedDimensions), rowBytes: expectedDimensions * MemoryLayout<Float>.stride)
-                vImageConvert_Planar16FtoPlanarF(&sV, &dV, vImage_Flags(kvImageDoNotTile))
-            }
-        }
-        return LoadedEmbeddingMatrix(paths: paths, matrix: flat32, dimensions: expectedDimensions)
     }
 
     public func entriesWithMetadataByPaths(_ paths: [String]) -> [String: FileEntry] {
@@ -2211,16 +1967,16 @@ public actor SQLiteSearchIndex {
 
     // MARK: - Sequential Column Projections & Decoders
 
-    private static let metadataColumnCount: Int32 = 34
+    private static let metadataColumnCount: Int32 = 32
     private static let metadataColumnsOnly = """
-    m.file_size, m.mtime, m.metadata_version,
+    m.file_size, m.mtime,
     m.duration, m.sample_rate, m.bit_depth, m.channels, m.format_label, m.bit_rate,
     m.note_count, m.track_count, m.time_signature,
     m.title, m.artist, m.album, m.genre, m.comment,
     m.bpm, m.bpm_source, m.bpm_confidence, m.bpm_conflict_note,
     m.key_tonic, m.key_mode, m.key_source, m.key_confidence,
     m.root_note_pc, m.root_note_octave, m.root_note_midi, m.root_note_source, m.root_note_confidence,
-    m.musical_analysis_status, m.musical_analysis_version, m.updated_at, m.midi_preview_bpm
+    m.musical_analysis_status, m.updated_at, m.midi_preview_bpm
     """
 
     private static let entryWithMetadataColumns = """
@@ -2276,11 +2032,11 @@ public actor SQLiteSearchIndex {
     }
 
     private static func decodeMetadata(_ r: inout SQLRow, path: String) -> FileMetadataRecord? {
-        if r.isNull(offset: 2) {
+        if r.isNull() {
             r.skip(metadataColumnCount)
             return nil
         }
-        let fileSize = r.int64(), mtime = r.double(), metadataVersion = r.int()
+        let fileSize = r.int64(), mtime = r.double()
         let duration = r.optDouble(), sampleRate = r.optDouble(), bitDepth = r.optInt()
         let channels = r.optInt(), formatLabel = r.text(), bitRate = r.optInt()
         let noteCount = r.optInt(), trackCount = r.optInt(), timeSignature = r.text()
@@ -2291,10 +2047,10 @@ public actor SQLiteSearchIndex {
         let rootPC = r.optInt(), rootOct = r.optInt(), rootMIDI = r.optInt()
         let rootNote: RootNote? = rootPC.map { RootNote(pitchClass: $0, octave: rootOct, midiNote: rootMIDI) }
         let rootNoteSource = r.metadataSource(), rootNoteConfidence = r.optDouble()
-        let musicalStatus = r.analysisStatus(), musicalVersion = r.int(), updatedAt = r.double(), midiPreviewBPM = r.optDouble()
+        let musicalStatus = r.analysisStatus(), updatedAt = r.double(), midiPreviewBPM = r.optDouble()
 
         return FileMetadataRecord(payload: FileMetadataRecord.Payload(
-            path: path, fileSize: fileSize, mtime: mtime, metadataVersion: metadataVersion,
+            path: path, fileSize: fileSize, mtime: mtime,
             duration: duration, sampleRate: sampleRate, bitDepth: bitDepth, channels: channels,
             formatLabel: formatLabel, bitRate: bitRate, noteCount: noteCount, trackCount: trackCount,
             timeSignature: timeSignature, title: title, artist: artist, album: album, genre: genre,
@@ -2302,7 +2058,7 @@ public actor SQLiteSearchIndex {
             bpmConflictNote: bpmConflictNote, midiPreviewBPM: midiPreviewBPM, musicalKey: musicalKey,
             keySource: keySource, keyConfidence: keyConfidence, rootNote: rootNote,
             rootNoteSource: rootNoteSource, rootNoteConfidence: rootNoteConfidence,
-            musicalAnalysisStatus: musicalStatus, musicalAnalysisVersion: musicalVersion, updatedAt: updatedAt
+            musicalAnalysisStatus: musicalStatus, updatedAt: updatedAt
         ))
     }
 

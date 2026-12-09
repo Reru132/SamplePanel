@@ -251,8 +251,7 @@ public final class MetadataInspectorViewController: NSViewController {
                 guard let self else { return }
                 self.onRequestFindSimilar?(self.entry)
             })
-            let needsMusicalRefresh = metadata?.needsOnDemandMusicalAnalysis(
-                category: entry.category, featureStatus: embeddingStatus) ?? true
+            let needsMusicalRefresh = metadata?.needsOnDemandMusicalAnalysis(category: entry.category) ?? true
             if !isAnalyzingNow && (needsMusicalRefresh || embeddingStatus != .done) {
                 actionRow.addArrangedSubview(makeActionButton("Analyze Now") { [weak self] in
                     guard let self else { return }

@@ -229,8 +229,7 @@ public final class BackgroundAnalysisCoordinator: @unchecked Sendable {
             let featureStatus = await searchIndex.embeddingStatus(for: entry)
             var source = entry
             source.metadata = meta
-            let needsMusicalOnDemand = includeMusical && meta.needsOnDemandMusicalAnalysis(
-                category: entry.category, featureStatus: featureStatus)
+            let needsMusicalOnDemand = includeMusical && meta.needsOnDemandMusicalAnalysis(category: entry.category)
             let job = SQLiteSearchIndex.AnalysisJob(
                 id: 0, entry: source,
                 needsEmbedding: includeEmbedding && entry.isPreviewableAudio && (featureStatus == .pending || featureStatus == .failed),
@@ -268,7 +267,7 @@ public final class BackgroundAnalysisCoordinator: @unchecked Sendable {
                                                rootNote: result.rootNote, rootNoteConfidence: result.rootNoteConfidence,
                                                bpmConflictNote: result.bpmConflictNote,
                                                rejectsAnalyzedBPM: result.rejectsAnalyzedBPM, status: result.status,
-                                               version: FileMetadataRecord.currentMusicalAnalysisVersion, updatedAt: now, source: source)
+                                               updatedAt: now, source: source)
         }
         let loaded: (samples: [Float], sampleRate: Double, fileDuration: TimeInterval)
         do {

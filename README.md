@@ -6,7 +6,7 @@ SamplePanel is a macOS menu bar app for browsing and auditioning audio samples a
 
 ## Install
 
-Requires **macOS 27.0 or later** on an **Apple silicon Mac**. Intel Macs are not supported.
+SamplePanel targets current macOS on **Apple silicon** and requires **macOS 27.0 or later**. Intel Macs and earlier macOS releases are not supported.
 
 Download `SamplePanel-v0.1.0-beta.1-macos-arm64.zip` from the [first beta release](https://github.com/Reru132/SamplePanel/releases/tag/v0.1.0-beta.1), unzip it, move `SamplePanel.app` to Applications, and try opening it in Finder. The release notes include the ZIP's SHA-256 checksum.
 
@@ -21,6 +21,8 @@ The app is ad-hoc signed, not Developer ID signed or notarized. Gatekeeper may b
 To open the panel with a **four-finger tap**, add your DAW under **Settings… → General → Allowed Apps Only**, or choose **All Apps (Global)**. The default allowed-app list is empty. The gesture uses a private macOS API and may stop working on some macOS versions or devices; the menu bar works without it.
 
 This is an initial beta. BPM and key estimates can be wrong, and completed drops have not been verified across DAWs.
+
+When the search cache format changes, SamplePanel rebuilds the index for available libraries. Search and similarity results can be incomplete until reindexing and analysis catch up. Registered libraries, preferences, Recently Used history, and source files are kept.
 
 ## Build from source
 
@@ -38,3 +40,5 @@ Reru developed SamplePanel for their own music production setup, made the design
 [MIT License](LICENSE) · [Asset and implementation provenance](docs/copyright-provenance.md)
 
 [Music analysis v6: comparison with PR #1](docs/analysis-integration.md) (Japanese)
+
+[Preview, runtime and cache decisions: comparison with PRs #2–#5](docs/preview-integration.md) (Japanese)

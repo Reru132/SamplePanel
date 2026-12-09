@@ -1,5 +1,6 @@
 import AppKit
 import GlintCore
+import OSLog
 
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -31,7 +32,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             searchIndex = try SQLiteSearchIndex()
             #endif
         } catch {
-            // Fallback to in-memory index if Application Support is unwritable.
+            // The persistent database may be temporarily inaccessible; never replace it on failure.
+            Logger(subsystem: "com.glint.app", category: "Storage").error(
+                "Opening the persistent index failed; usage in this launch will not be saved: \(String(describing: error), privacy: .private)")
             searchIndex = try! SQLiteSearchIndex(inMemory: true)
         }
 

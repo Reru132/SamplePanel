@@ -6,7 +6,7 @@ SamplePanel は、音声サンプルや MIDI ファイルを探して試聴し�
 
 ## インストール
 
-**macOS 27.0 以降**を搭載した **Apple シリコン Mac** が必要です。Intel Mac には対応していません。
+SamplePanel は **Apple シリコン Mac** の最新世代の macOS を対象とし、**macOS 27.0 以降**が必要です。Intel Mac とそれ以前の macOS には対応していません。
 
 [初回ベータのリリース](https://github.com/Reru132/SamplePanel/releases/tag/v0.1.0-beta.1)から `SamplePanel-v0.1.0-beta.1-macos-arm64.zip` をダウンロードして展開し、`SamplePanel.app` を「アプリケーション」フォルダに移して Finder から開いてください。ZIP の SHA-256 はリリースノートに記載しています。
 
@@ -21,6 +21,8 @@ SamplePanel は、音声サンプルや MIDI ファイルを探して試聴し�
 **4本指タップ**で開くには、**Settings… → General → Allowed Apps Only** で DAW を追加するか、**All Apps (Global)** を選びます。初期状態の許可リストは空です。4本指タップは macOS の非公開 API を使用しているため、OS や機器によって動作しない場合があります。その場合もメニューバーから開けます。
 
 初回ベータ版です。BPM やキーの推定が外れることがあり、DAW 側でのドロップ完了は各 DAW で網羅的に確認したわけではありません。
+
+検索キャッシュの形式が変わると、利用可能なライブラリから索引を再構築します。再索引・解析が終わるまでは検索や類似検索の結果が揃わないことがあります。ライブラリ登録、設定、Recently Used の履歴、元ファイルは保持します。
 
 ## ソースからのビルド
 
@@ -38,3 +40,5 @@ Reru が自身の音楽制作環境に合わせて個人で開発したツール
 [MIT ライセンス](LICENSE) · [実装とアセットの来歴（英語）](docs/copyright-provenance.md)
 
 [音楽解析 v6：PR #1 との比較・統合記録](docs/analysis-integration.md)
+
+[試聴・実行環境・キャッシュ方針：PR #2–#5 の比較・統合記録](docs/preview-integration.md)
