@@ -1,16 +1,31 @@
 import Foundation
 import AVFAudio
+import AudioToolbox
 
-/// Drives the native DLS samplers at event deadlines. All transport mutations and sampler messages
-/// are serialized by a control-side lock, never taken by the Core Audio render callback.
+/// Drives the macOS-native multi-timbral DLS synthesizer at event deadlines. All transport
+/// mutations and instrument messages are serialized by a control-side lock, never taken by the
+/// Core Audio render callback. The mono-timbral AUSampler pair remains only as a defensive
+/// fallback if the system DLS component is unavailable.
 final class MIDIPlayer: @unchecked Sendable {
     static let systemSoundBankURL = URL(fileURLWithPath: "/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls")
 
+    private enum InstrumentSet {
+        case dls(AVAudioUnitMIDIInstrument)
+        case legacySamplers(melodic: AVAudioUnitSampler, percussion: AVAudioUnitSampler)
+
+        var nodes: [AVAudioUnitMIDIInstrument] {
+            switch self {
+            case .dls(let instrument): return [instrument]
+            case .legacySamplers(let melodic, let percussion): return [melodic, percussion]
+            }
+        }
+    }
+
     private let lock = NSLock()
     private let schedulerQueue = DispatchQueue(label: "com.glint.midi.scheduler", qos: .userInteractive)
-    private var samplerPair: (melodic: AVAudioUnitSampler, percussion: AVAudioUnitSampler)?
+    private var instrumentSet: InstrumentSet?
     private var volumeValue: Float = 0.85
-    // Sound bank setup belongs to AudioPreviewEngine's engine queue, outside either transport lock.
+    // Legacy sound bank setup belongs to AudioPreviewEngine's engine queue, outside either transport lock.
     private var percussionPrepared = false
     private var melodicProgram: UInt8?
 
@@ -21,7 +36,7 @@ final class MIDIPlayer: @unchecked Sendable {
     private var audibleChannels: UInt16 = 0
     var onPlaybackFinished: (@Sendable () -> Void)?
 
-    var hasAllocatedSamplers: Bool { lock.withLock { samplerPair != nil } }
+    var hasAllocatedInstruments: Bool { lock.withLock { instrumentSet != nil } }
     var isPlaying: Bool { lock.withLock { timeline != nil } }
 
     var volume: Float {
@@ -29,29 +44,51 @@ final class MIDIPlayer: @unchecked Sendable {
         set {
             lock.withLock {
                 volumeValue = min(max(newValue, 0), 1)
-                samplerPair?.melodic.volume = volumeValue
-                samplerPair?.percussion.volume = volumeValue
+                if let instrumentSet {
+                    for node in instrumentSet.nodes { node.volume = volumeValue }
+                }
             }
         }
     }
 
-    func ensureSamplers() -> (melodic: AVAudioUnitSampler, percussion: AVAudioUnitSampler) {
-        if let pair = lock.withLock({ samplerPair }) { return pair }
-        let pair = (melodic: AVAudioUnitSampler(), percussion: AVAudioUnitSampler())
+    private static func makeDLSSynth() -> AVAudioUnitMIDIInstrument? {
+        var description = AudioComponentDescription(
+            componentType: kAudioUnitType_MusicDevice,
+            componentSubType: kAudioUnitSubType_DLSSynth,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        guard AudioComponentFindNext(nil, &description) != nil else { return nil }
+        return AVAudioUnitMIDIInstrument(audioComponentDescription: description)
+    }
+
+    @discardableResult
+    private func ensureInstrumentSet() -> InstrumentSet {
+        if let set = lock.withLock({ instrumentSet }) { return set }
+        let set = Self.makeDLSSynth().map(InstrumentSet.dls)
+            ?? InstrumentSet.legacySamplers(melodic: AVAudioUnitSampler(), percussion: AVAudioUnitSampler())
         return lock.withLock {
-            pair.melodic.volume = volumeValue
-            pair.percussion.volume = volumeValue
-            samplerPair = pair
-            return pair
+            for node in set.nodes { node.volume = volumeValue }
+            instrumentSet = set
+            return set
         }
     }
 
+    func ensureInstruments() -> [AVAudioUnitMIDIInstrument] {
+        ensureInstrumentSet().nodes
+    }
+
     func prepareInstrument(for score: MIDIPreviewScore) {
+        // DLSSynth is multi-timbral and already uses macOS's General MIDI bank. Only the legacy
+        // fallback needs the old mono-timbral program preload path.
+        let set = ensureInstrumentSet()
+        guard case .legacySamplers(let melodic, let percussion) = set else { return }
+
         let needsPercussion = (score.channels & (1 << 9)) != 0
         let needsMelodic = melodicProgram != score.initialProgram
         let loadPercussion = needsPercussion && !percussionPrepared
         guard needsMelodic || loadPercussion else { return }
-        let (melodic, percussion) = ensureSamplers()
         if needsMelodic {
             try? melodic.loadSoundBankInstrument(at: Self.systemSoundBankURL, program: score.initialProgram,
                                                 bankMSB: UInt8(kAUSampler_DefaultMelodicBankMSB), bankLSB: 0)
@@ -80,6 +117,7 @@ final class MIDIPlayer: @unchecked Sendable {
                 return
             }
             audibleChannels = score.channels
+            resetPerformanceStateLocked(score.channels)
             timeline = MIDIPlaybackTimeline(score: score, rate: rate, looping: looping, offset: offset, now: Self.now)
             timeline?.begin(send: send)
             let token = generation
@@ -165,16 +203,86 @@ final class MIDIPlayer: @unchecked Sendable {
 
     private static var now: TimeInterval { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
 
+    private func resetPerformanceStateLocked(_ channels: UInt16) {
+        guard let set = instrumentSet else { return }
+        for channel: UInt8 in 0..<16 where channels & (1 << channel) != 0 {
+            switch set {
+            case .dls(let instrument):
+                instrument.sendController(120, withValue: 0, onChannel: channel) // All Sound Off
+                instrument.sendController(121, withValue: 0, onChannel: channel) // Reset All Controllers
+                instrument.sendController(1, withValue: 0, onChannel: channel)
+                instrument.sendController(7, withValue: 100, onChannel: channel)
+                instrument.sendController(10, withValue: 64, onChannel: channel)
+                instrument.sendController(11, withValue: 127, onChannel: channel)
+                instrument.sendController(64, withValue: 0, onChannel: channel)
+                instrument.sendController(65, withValue: 0, onChannel: channel)
+                // RP-015 intentionally leaves effect depths unchanged, but a fresh DLSSynth starts
+                // with reverb send 40 and the other effect sends at zero. Restore those defaults so
+                // automation from one preview cannot color the next file that omits them.
+                instrument.sendController(91, withValue: 40, onChannel: channel)
+                instrument.sendController(92, withValue: 0, onChannel: channel)
+                instrument.sendController(93, withValue: 0, onChannel: channel)
+                instrument.sendController(94, withValue: 0, onChannel: channel)
+                instrument.sendController(95, withValue: 0, onChannel: channel)
+                instrument.sendController(0, withValue: 0, onChannel: channel)
+                instrument.sendController(32, withValue: 0, onChannel: channel)
+                instrument.sendProgramChange(0, onChannel: channel)
+                instrument.sendPitchBend(8_192, onChannel: channel)
+                instrument.sendPressure(0, onChannel: channel)
+            case .legacySamplers(let melodic, let percussion):
+                let target = channel == 9 ? percussion : melodic
+                target.sendController(120, withValue: 0, onChannel: channel)
+                target.sendController(121, withValue: 0, onChannel: channel)
+            }
+        }
+    }
+
     private func send(_ event: MIDIPlaybackEvent) {
-        guard let pair = samplerPair else { return }
+        guard let set = instrumentSet else { return }
         switch event {
         case .noteOn(let note):
-            (note.isPercussion ? pair.percussion : pair.melodic).startNote(note.pitch, withVelocity: note.velocity, onChannel: note.channel)
+            switch set {
+            case .dls(let instrument):
+                instrument.startNote(note.pitch, withVelocity: note.velocity, onChannel: note.channel)
+            case .legacySamplers(let melodic, let percussion):
+                (note.isPercussion ? percussion : melodic).startNote(note.pitch, withVelocity: note.velocity, onChannel: note.channel)
+            }
         case .noteOff(let note):
-            (note.isPercussion ? pair.percussion : pair.melodic).stopNote(note.pitch, onChannel: note.channel)
+            switch set {
+            case .dls(let instrument):
+                instrument.stopNote(note.pitch, onChannel: note.channel)
+            case .legacySamplers(let melodic, let percussion):
+                (note.isPercussion ? percussion : melodic).stopNote(note.pitch, onChannel: note.channel)
+            }
+        case .channel(let event):
+            // Program/bank changes are inherently multi-timbral. The legacy mono-timbral fallback
+            // intentionally ignores them rather than contaminating every channel with one patch.
+            guard case .dls(let instrument) = set else { return }
+            switch event.kind {
+            case .controlChange:
+                instrument.sendController(event.data1, withValue: event.data2, onChannel: event.channel)
+            case .programChange:
+                instrument.sendProgramChange(event.data1, onChannel: event.channel)
+            case .pitchBend:
+                instrument.sendPitchBend((UInt16(event.data2) << 7) | UInt16(event.data1), onChannel: event.channel)
+            case .channelPressure:
+                instrument.sendPressure(event.data1, onChannel: event.channel)
+            case .polyphonicPressure:
+                instrument.sendPressure(forKey: event.data1, withValue: event.data2, onChannel: event.channel)
+            }
+        case .systemExclusive(let event):
+            guard case .dls(let instrument) = set else { return }
+            instrument.sendMIDISysExEvent(event.data)
+        case .resetPerformanceState(let channels):
+            resetPerformanceStateLocked(channels)
         case .cut(let channels):
             for channel: UInt8 in 0..<16 where channels & (1 << channel) != 0 {
-                (channel == 9 ? pair.percussion : pair.melodic).sendController(120, withValue: 0, onChannel: channel)
+                switch set {
+                case .dls(let instrument):
+                    instrument.sendController(120, withValue: 0, onChannel: channel)
+                case .legacySamplers(let melodic, let percussion):
+                    (channel == 9 ? percussion : melodic).sendController(120, withValue: 0, onChannel: channel)
+                }
             }
         }
     }

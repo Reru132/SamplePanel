@@ -121,7 +121,7 @@ struct MIDIPreviewTimingTests {
         timeline.begin(send: send)
         let finishedAtWrap = timeline.advance(to: 100.127, send: send)
         #expect(!finishedAtWrap)
-        #expect(events == [.noteOn(notes[2]), .noteOff(notes[2]), .cut(score.channels), .noteOn(notes[0])])
+        #expect(events == [.noteOn(notes[2]), .noteOff(notes[2]), .resetPerformanceState(score.channels), .noteOn(notes[0])])
         #expect(abs(timeline.position(at: 100.127) - 0.004) < 1e-12)
         #expect(timeline.nextDeadline == 100.25)
         timeline.looping = false
@@ -154,7 +154,97 @@ struct MIDIPreviewTimingTests {
         #expect(events == [.noteOn(notes[1]), .noteOff(notes[1]), .noteOn(notes[2])])
     }
 
-    @Test("Latest request owns the sampler; pending BPM/seek changes and Stop cannot publish a stale voice")
+    @Test("All Notes Off terminates live voice tracking and is not resurrected by seek chasing")
+    func allNotesOffCutsVoiceState() throws {
+        let data = try MIDIFileParser.parse(data: midiFile([
+            [0, 0x90, 60, 96,
+             0x83, 0x60, 0xB0, 123, 0,
+             0x83, 0x60, 0x80, 60, 0,
+             0, 0xff, 0x2f, 0]
+        ]))
+        let allNotesOff = data.channelEvents[0]
+        checkSequence(data, timing: MIDIPreviewTiming(data: data, config: .init()),
+                      expected: [0, 0.5, 1.0], events: [
+                        [.noteOn(data.notes[0])], [.channel(allNotesOff)], []
+                      ])
+
+        var events: [MIDIPlaybackEvent] = []
+        let send: (MIDIPlaybackEvent) -> Void = { events.append($0) }
+        var seek = MIDIPlaybackTimeline(score: MIDIPreviewScore(data: data), rate: 1,
+                                        looping: false, offset: 0.75, now: 10)
+        seek.begin(send: send)
+        #expect(events == [])
+        #expect(seek.nextDeadline == 10.25)
+    }
+
+    @Test("Program changes retain SMF event order relative to overlapping note gates")
+    func programChangeOrdering() throws {
+        let data = try MIDIFileParser.parse(data: midiFile([
+            [0, 0xC0, 10,
+             0, 0x90, 60, 96,
+             0x83, 0x60, 0x80, 60, 0,
+             0, 0xC0, 20,
+             0, 0x90, 64, 96,
+             0x83, 0x60, 0x80, 64, 0,
+             0, 0xff, 0x2f, 0]
+        ]))
+        let notes = data.notes
+        let pc10 = data.channelEvents.first { $0.data1 == 10 }!
+        let pc20 = data.channelEvents.first { $0.data1 == 20 }!
+        checkSequence(data, timing: MIDIPreviewTiming(data: data, config: .init()),
+                      expected: [0, 0.5, 1.0], events: [
+                        [.channel(pc10), .noteOn(notes[0])],
+                        [.noteOff(notes[0]), .channel(pc20), .noteOn(notes[1])],
+                        [.noteOff(notes[1])]
+                      ])
+    }
+
+    @Test("Seek reconstructs bank, program, controllers, pitch bend and pressure before chasing a held note")
+    func seekRestoresChannelState() throws {
+        let data = try MIDIFileParser.parse(data: midiFile([
+            [0, 0xF0, 0x05, 0x7E, 0x7F, 0x09, 0x01, 0xF7,
+             0, 0xB0, 0, 1,
+             0, 0xB0, 32, 2,
+             0, 0xC0, 5,
+             0, 0xB0, 1, 77,
+             0, 0xB0, 121, 0,
+             0, 0xB0, 101, 0,
+             0, 0xB0, 100, 2,
+             0, 0xB0, 6, 12,
+             0, 0xB0, 38, 0,
+             0, 0xB0, 101, 127,
+             0, 0xB0, 100, 127,
+             0, 0xB0, 39, 127,
+             0, 0xB0, 7, 90,
+             0, 0xE0, 0x00, 0x48,
+             0, 0xD0, 44,
+             0, 0x90, 60, 96,
+             0x81, 0x70, 0xA0, 60, 30,
+             0x85, 0x50, 0x80, 60, 0,
+             0, 0xff, 0x2f, 0]
+        ]))
+        var events: [MIDIPlaybackEvent] = []
+        let send: (MIDIPlaybackEvent) -> Void = { events.append($0) }
+        var timeline = MIDIPlaybackTimeline(score: MIDIPreviewScore(data: data), rate: 1,
+                                            looping: false, offset: 0.5, now: 20)
+        timeline.begin(send: send)
+
+        func e(_ kind: MIDIChannelEventKind, _ data1: UInt8, _ data2: UInt8 = 0) -> MIDIPlaybackEvent {
+            .channel(MIDIChannelEvent(time: 0.5, channel: 0, kind: kind, data1: data1, data2: data2))
+        }
+        #expect(events == [
+            .systemExclusive(MIDISystemExclusiveEvent(time: 0.5, data: Data([0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7]))),
+            e(.controlChange, 0, 1), e(.controlChange, 32, 2), e(.programChange, 5),
+            e(.controlChange, 121, 0),
+            e(.controlChange, 101, 0), e(.controlChange, 100, 2), e(.controlChange, 6, 12),
+            e(.controlChange, 38, 0), e(.controlChange, 101, 127), e(.controlChange, 100, 127),
+            e(.controlChange, 7, 90), e(.pitchBend, 0, 0x48), e(.channelPressure, 44),
+            .noteOn(data.notes[0]), e(.polyphonicPressure, 60, 30)
+        ])
+        #expect(timeline.nextDeadline == 20.5)
+    }
+
+    @Test("Latest request owns the instrument; pending BPM/seek changes and Stop cannot publish a stale voice")
     func engineIntegration() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -203,6 +293,106 @@ struct MIDIPreviewTimingTests {
         try await Task.sleep(for: .milliseconds(80))
         #expect(engine.playbackProgress == PlaybackProgress(isPlaying: false, currentTime: 0, duration: 1.75))
         #expect(try Data(contentsOf: url) == multiTempoFile)
+    }
+
+    @Test("Seek preserves sustain-pedal tails without resurrecting them after pedal release")
+    func seekRestoresSustainPedalTail() throws {
+        let data = try MIDIFileParser.parse(data: midiFile([[
+            0, 0xB0, 64, 127,
+            0, 0x90, 60, 96,
+            0x81, 0x70, 0x80, 60, 0,       // key-off at tick 240 (.25 s)
+            0x81, 0x70, 0xB0, 64, 0,       // pedal release at tick 480 (.5 s)
+            0x81, 0x70, 0xFF, 0x2F, 0
+        ]]))
+        let score = MIDIPreviewScore(data: data)
+        func events(at offset: TimeInterval) -> [MIDIPlaybackEvent] {
+            var timeline = MIDIPlaybackTimeline(score: score, rate: 1, looping: false, offset: offset, now: 0)
+            var events: [MIDIPlaybackEvent] = []
+            timeline.begin { events.append($0) }
+            return events
+        }
+
+        let sustained = events(at: 0.4)
+        let note = data.notes[0]
+        #expect(sustained == [
+            .channel(MIDIChannelEvent(time: 0.4, channel: 0, kind: .controlChange, data1: 64, data2: 127)),
+            .noteOn(note),
+            .noteOff(note)
+        ])
+
+        let released = events(at: 0.6)
+        #expect(!released.contains { if case .noteOn = $0 { return true }; return false })
+        #expect(!released.contains { if case .noteOff = $0 { return true }; return false })
+
+        let cutData = try MIDIFileParser.parse(data: midiFile([[
+            0, 0xB0, 64, 127,
+            0, 0x90, 60, 96,
+            0x81, 0x70, 0xB0, 120, 0,        // All Sound Off before the authored key-off
+            0x81, 0x70, 0x80, 60, 0,
+            0x81, 0x70, 0xFF, 0x2F, 0
+        ]]))
+        var cutTimeline = MIDIPlaybackTimeline(score: MIDIPreviewScore(data: cutData), rate: 1,
+                                               looping: false, offset: 0.6, now: 0)
+        var cutEvents: [MIDIPlaybackEvent] = []
+        cutTimeline.begin { cutEvents.append($0) }
+        #expect(!cutEvents.contains { if case .noteOn = $0 { return true }; return false })
+
+        let allNotesOffData = try MIDIFileParser.parse(data: midiFile([[
+            0, 0xB0, 64, 127,
+            0, 0x90, 60, 96,
+            0x81, 0x70, 0xB0, 123, 0,        // implicit key-off at .25 s while sustain is down
+            0x81, 0x70, 0x80, 60, 0,         // authored key-off at .5 s
+            0x81, 0x70, 0xB0, 64, 0,         // pedal release at .75 s
+            0x81, 0x70, 0xFF, 0x2F, 0
+        ]]))
+        let allNotesOffScore = MIDIPreviewScore(data: allNotesOffData)
+        func allNotesOffEvents(at offset: TimeInterval) -> [MIDIPlaybackEvent] {
+            var timeline = MIDIPlaybackTimeline(score: allNotesOffScore, rate: 1, looping: false, offset: offset, now: 0)
+            var events: [MIDIPlaybackEvent] = []
+            timeline.begin { events.append($0) }
+            return events
+        }
+        let chasedTail = allNotesOffEvents(at: 0.4)
+        let tailNote = allNotesOffData.notes[0]
+        #expect(chasedTail == [
+            .channel(MIDIChannelEvent(time: 0.4, channel: 0, kind: .controlChange, data1: 64, data2: 127)),
+            .noteOn(tailNote),
+            .noteOff(tailNote)
+        ])
+        #expect(allNotesOffEvents(at: 0.6).contains(.noteOff(tailNote)))
+        #expect(!allNotesOffEvents(at: 0.8).contains { if case .noteOn = $0 { return true }; return false })
+    }
+
+    @Test("Dense channel automation keeps seek reconstruction compressed and control-side cost bounded")
+    func denseAutomationSeekCost() throws {
+        var track: [UInt8] = [0, 0x90, 60, 96]
+        for index in 0..<10_000 {
+            track.append(1) // one-tick spacing: ten seconds of dense 1 ms-class automation
+            if index % 2 == 0 {
+                track += [0xB0, 11, UInt8(32 + (index % 96))]
+            } else {
+                track += [0xE0, UInt8(index % 128), UInt8((index * 3) % 128)]
+            }
+        }
+        track += [1, 0x80, 60, 0, 0, 0xFF, 0x2F, 0]
+        let parseStart = ContinuousClock.now
+        let data = try MIDIFileParser.parse(data: midiFile([track]))
+        let parseMs = Double((ContinuousClock.now - parseStart).components.attoseconds) / 1e15
+            + Double((ContinuousClock.now - parseStart).components.seconds) * 1000
+        #expect(data.channelEvents.count == 10_000)
+        let score = MIDIPreviewScore(data: data)
+        var sent = 0
+        let seekStart = ContinuousClock.now
+        for _ in 0..<100 {
+            var timeline = MIDIPlaybackTimeline(score: score, rate: 1, looping: false,
+                                                offset: data.duration / 2, now: 0)
+            timeline.begin { _ in sent += 1 }
+        }
+        let seekElapsed = ContinuousClock.now - seekStart
+        let seekMs = Double(seekElapsed.components.attoseconds) / 1e15 + Double(seekElapsed.components.seconds) * 1000
+        print(String(format: "[BENCH] 10,000-event MIDI parse=%.2f ms, compressed seek reconstruction=%.3f ms/seek", parseMs, seekMs / 100))
+        #expect(sent < 2_000) // 100 seeks must not replay the 1,000,000 scanned automation events.
+        #expect(seekMs / 100 < 20)
     }
 
     private func checkSequence(_ data: MIDIFileData, timing: MIDIPreviewTiming, expected: [Double], events: [[MIDIPlaybackEvent]]) {

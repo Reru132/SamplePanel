@@ -83,7 +83,7 @@ private final class AudioOutputHost: @unchecked Sendable {
     private let midiReadyFlag = Atomic<Bool>(false)
 
     private var configured = false
-    private var midiSamplersAttached = false
+    private var midiInstrumentsAttached = false
     private var sourceNode: AVAudioSourceNode?
     private var idlePauseWorkItem: DispatchWorkItem?
     private var idleStopWorkItem: DispatchWorkItem?
@@ -157,14 +157,13 @@ private final class AudioOutputHost: @unchecked Sendable {
             configured = true
         }
 
-        if needsMIDI && !midiSamplersAttached {
-            let (melodic, percussion) = midiPlayer.ensureSamplers()
-            if melodic.engine !== engine { engine.attach(melodic) }
-            if percussion.engine !== engine { engine.attach(percussion) }
-            _ = try? engine.connectNode(melodic, to: engine.mainMixerNode, format: nil)
-            _ = try? engine.connectNode(percussion, to: engine.mainMixerNode, format: nil)
+        if needsMIDI && !midiInstrumentsAttached {
+            for node in midiPlayer.ensureInstruments() {
+                if node.engine !== engine { engine.attach(node) }
+                _ = try? engine.connectNode(node, to: engine.mainMixerNode, format: nil)
+            }
             midiPlayer.volume = volume
-            midiSamplersAttached = true
+            midiInstrumentsAttached = true
         }
 
         if !engine.isRunning {
@@ -173,7 +172,7 @@ private final class AudioOutputHost: @unchecked Sendable {
         }
         let running = engine.isRunning
         runningFlag.store(running, ordering: .releasing)
-        midiReadyFlag.store(running && midiSamplersAttached, ordering: .releasing)
+        midiReadyFlag.store(running && midiInstrumentsAttached, ordering: .releasing)
         return running
     }
 
@@ -267,7 +266,7 @@ private final class AudioOutputHost: @unchecked Sendable {
                 self.sourceNode = nil
             }
             self.configured = false
-            self.midiSamplersAttached = false
+            self.midiInstrumentsAttached = false
             self.runningFlag.store(false, ordering: .releasing)
             self.midiReadyFlag.store(false, ordering: .releasing)
             self.onConfigurationReset?()
@@ -667,7 +666,7 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                 return .handledSync(scheduleIdleIfStopped: false)
             }
 
-            // O(1) MIDI scrub fast path: already-loaded score with warm samplers skips engineQueue hops.
+            // O(1) MIDI scrub fast path: already-loaded score with warm instruments skips engineQueue hops.
             if entry.isPreviewableMIDI,
                case .midi(let score, true) = s.activeMedia,
                case .midi(let displayed, _) = s.currentContent, displayed.path == entry.path,

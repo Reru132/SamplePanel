@@ -75,6 +75,44 @@ struct MIDIFileParserTests {
         #expect(abs(parsed.duration - 1.5) < 0.01)
     }
 
+    @Test("Parses ordered channel performance events while preserving the legacy program list")
+    func parsesChannelPerformanceEvents() throws {
+        let track: [UInt8] = [
+            0x00, 0xF0, 0x05, 0x7E, 0x7F, 0x09, 0x01, 0xF7, // GM system on
+            0x00, 0xB0, 0, 1,       // Bank Select MSB = 1
+            0x00, 0xB0, 32, 2,      // Bank Select LSB = 2
+            0x00, 0xC0, 5,          // Program 5
+            0x00, 0xB0, 7, 90,      // Channel volume
+            0x00, 0xE0, 0x00, 0x48, // Pitch bend 0x2400
+            0x00, 0xD0, 44,         // Channel pressure
+            0x00, 0xA0, 60, 30,     // Polyphonic pressure
+            0x00, 0x90, 60, 96,
+            0x83, 0x60, 0x80, 60, 0,
+            0x00, 0xF0, 0x02, 0x7E, 0x7F, // unterminated SysEx is ignored rather than forwarded partially
+            0x00, 0xFF, 0x2F, 0x00
+        ]
+        let parsed = try MIDIFileParser.parse(data: buildMIDIFile(tracks: [track]))
+
+        #expect(parsed.programChanges.count == 1)
+        #expect(parsed.programChanges.first?.program == 5)
+        #expect(parsed.systemExclusiveEvents.count == 1)
+        #expect(parsed.systemExclusiveEvents.first?.time == 0)
+        #expect(parsed.systemExclusiveEvents.first?.data == Data([0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7]))
+        #expect(parsed.channelEvents.count == 7)
+        #expect(parsed.channelEvents.map(\.kind) == [
+            .controlChange, .controlChange, .programChange, .controlChange,
+            .pitchBend, .channelPressure, .polyphonicPressure
+        ])
+        #expect(parsed.channelEvents[0].data1 == 0 && parsed.channelEvents[0].data2 == 1)
+        #expect(parsed.channelEvents[1].data1 == 32 && parsed.channelEvents[1].data2 == 2)
+        #expect(parsed.channelEvents[2].data1 == 5)
+        #expect(parsed.channelEvents[3].data1 == 7 && parsed.channelEvents[3].data2 == 90)
+        #expect(parsed.channelEvents[4].data1 == 0 && parsed.channelEvents[4].data2 == 0x48)
+        #expect(parsed.channelEvents[5].data1 == 44)
+        #expect(parsed.channelEvents[6].data1 == 60 && parsed.channelEvents[6].data2 == 30)
+        #expect(parsed.channelEvents.map(\.order) == parsed.channelEvents.map(\.order).sorted())
+    }
+
     @Test("Corrupted and empty MIDI files fail gracefully with typed errors")
     func handlesCorruptedMIDI() {
         #expect(throws: MIDIParseError.emptyOrTooShort) {
