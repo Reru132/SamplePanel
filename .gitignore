@@ -1,0 +1,43 @@
+# Build products and local verification runs
+.build/
+build/
+DerivedData/
+*.app/
+*.dSYM/
+*.xcarchive/
+*.xcresult/
+*.trace/
+*.log
+
+# Finder metadata
+.DS_Store
+._*
+
+# Local libraries and database snapshots (public fixtures are generated)
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Local environment and signing material; never stage real credentials
+.env
+.env.*
+!.env.example
+*.p8
+*.p12
+*.pfx
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+
+# SwiftPM and Xcode local state
+.swiftpm/
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+
+# Python verification scripts
+__pycache__/
+*.py[cod]
+.venv/

@@ -1,0 +1,72 @@
+name: SamplePanel
+options:
+  bundleIdPrefix: com.glint
+  deploymentTarget:
+    macOS: "27.0"
+  xcodeVersion: "27.2"
+  minimumXcodeGenVersion: "2.46.0"
+  createIntermediateGroups: true
+attributes:
+  ORGANIZATIONNAME: Reru
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "27.0"
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: NO
+    ENABLE_HARDENED_RUNTIME: NO
+    CODE_SIGN_IDENTITY: "-"
+targets:
+  GlintCore:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/GlintCore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.glint.core
+        DEFINES_MODULE: YES
+        OTHER_LDFLAGS: ["-lsqlite3"]
+    dependencies:
+      - sdk: AVFAudio.framework
+      - sdk: AudioToolbox.framework
+      - sdk: Accelerate.framework
+      - sdk: CoreML.framework
+      - sdk: CreateMLComponents.framework
+      - sdk: CoreServices.framework
+      - sdk: IOKit.framework
+  SamplePanel:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/GlintApp
+      - path: Resources/Assets.xcassets
+        buildPhase: resources
+      - path: Resources/AppIcon.icon
+        buildPhase: resources
+      - path: LICENSE
+        buildPhase: resources
+    entitlements:
+      path: Resources/Glint.entitlements
+    settings:
+      base:
+        INFOPLIST_FILE: Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        PRODUCT_BUNDLE_IDENTIFIER: com.glint.app
+        PRODUCT_NAME: SamplePanel
+        ENABLE_APP_SANDBOX: NO
+        LD_RUNPATH_SEARCH_PATHS: ["@executable_path/../Frameworks"]
+    dependencies:
+      - target: GlintCore
+      - sdk: AppKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: ServiceManagement.framework
+      - sdk: UniformTypeIdentifiers.framework
+  GlintCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/GlintCoreTests
+    dependencies:
+      - target: GlintCore
