@@ -197,12 +197,12 @@ struct AcousticAndMusicalAnalysisTests {
         #expect(unregRes.matches.first?.entry.name.hasPrefix("kick_tight") == true)
     }
 
-    // MARK: - 2. Scale Benchmark: 20,000 × 512 Exact Accelerate Cosine Similarity
+    // MARK: - 2. Scale Benchmark: 20,000 × 528 Exact Accelerate Cosine Similarity
 
-    @Test("Benchmark: 20,000 x 512 Accelerate vDSP_mmul exact similarity search latency & Float16 storage footprint")
+    @Test("Benchmark: 20,000 x 528 Accelerate vDSP_mmul exact similarity search latency & Float16 storage footprint")
     func similarityScaleBenchmark() {
         let rowCount = 20_000
-        let dims = 512
+        let dims = AudioFeatureExtractor.expectedDimensions
         var matrix = [Float](repeating: 0.01, count: rowCount * dims)
         // Plant an exact match at row 12,345
         var query = [Float](repeating: 0, count: dims)
@@ -219,11 +219,11 @@ struct AcousticAndMusicalAnalysisTests {
 
         let float16BytesPerFile = AudioFeatureExtractor.encodeFloat16Vector(query).count
         let totalStorageMB = Double(float16BytesPerFile * rowCount) / (1024.0 * 1024.0)
-        print(String(format: "[BENCH] 20,000x512 exact vDSP_mmul cosine=%.2f ms, Float16 storage=%d B/file (%.1f MB for 20k)", queryMs, float16BytesPerFile, totalStorageMB))
+        print(String(format: "[BENCH] 20,000x%d exact vDSP_mmul cosine=%.2f ms, Float16 storage=%d B/file (%.1f MB for 20k)", dims, queryMs, float16BytesPerFile, totalStorageMB))
 
         #expect(scores.count == rowCount)
         #expect(abs(scores[12_345] - 1.0) < 0.001)
-        #expect(float16BytesPerFile == 1024)
+        #expect(float16BytesPerFile == AudioFeatureExtractor.expectedDimensions * 2)
         #expect(queryMs < 50.0)
     }
 

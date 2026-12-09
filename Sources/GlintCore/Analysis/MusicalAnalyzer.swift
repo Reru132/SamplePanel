@@ -219,9 +219,7 @@ public enum MusicalAnalyzer {
             let isSingleNote = chromaSingleNote
                 || (isStaticYIN && (effectiveDuration < 1.5 || chroma.thirdRatio < 0.22))
 
-            let isHarmonic = !isPercussiveOrNoise
-                && !isSingleNote
-                && (chroma.activePCs >= 3 || chroma.distinctFramePCs >= 3 || chroma.thirdRatio >= 0.16)
+            let isHarmonic = !isPercussiveOrNoise && !isSingleNote
 
             if !skipKey && effectiveDuration >= minDurationForKey && isHarmonic {
                 if let (bestKey, conf) = matchKeyPosterior(hpcp36: chroma.hpcp36), conf >= 0.30 {
