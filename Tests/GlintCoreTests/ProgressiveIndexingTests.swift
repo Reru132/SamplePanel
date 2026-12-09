@@ -144,6 +144,47 @@ struct ProgressiveIndexingTests {
         #expect(await index.fileCount(libraryID: libraryID) == 2)
     }
 
+    @Test("Rows claimed by a nested library during a progressive parent scan are preserved")
+    func progressiveFinishPreservesReassignedNestedRows() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let parentID = UUID()
+        let childID = UUID()
+        let parentEntry = FileEntry(path: "/Parent/Child/Kick.wav", displayParentPath: "Child", libraryID: parentID, libraryName: "Parent", fileSize: 1024, modificationTime: 100)
+        let sibling = FileEntry(path: "/Parent/Other/Snare.wav", displayParentPath: "Other", libraryID: parentID, libraryName: "Parent", fileSize: 1024, modificationTime: 100)
+        try await index.syncLibrary(libraryID: parentID, entries: [parentEntry, sibling])
+
+        let token = try await index.beginProgressiveScan(libraryID: parentID)
+        #expect(try await index.ingestProgressiveScanBatch(token: token, libraryID: parentID, entries: [sibling]) == false)
+
+        let childEntry = FileEntry(path: parentEntry.path, displayParentPath: parentEntry.displayParentPath, libraryID: childID, libraryName: "Child", fileSize: parentEntry.fileSize, modificationTime: parentEntry.modificationTime)
+        try await progressiveSync(index: index, libraryID: childID, entries: [childEntry], batchSize: 1)
+        try await index.upsertMetadata([
+            FileMetadataRecord(path: childEntry.path, fileSize: childEntry.fileSize, mtime: childEntry.modificationTime, duration: 0.25, bpm: 128, bpmSource: .analyzed, musicalAnalysisStatus: .done)
+        ])
+
+        _ = try await index.finishProgressiveScan(token: token, retainingCachesUnder: ["/Parent/Child"])
+        #expect(await index.fileCount(libraryID: childID) == 1)
+        #expect(await index.fileCount(libraryID: parentID) == 1)
+        #expect((await index.metadata(forPath: childEntry.path))?.bpm == 128)
+        #expect(try await index.search(query: SearchQuery("kick"), activeLibraryIDs: [childID]).count == 1)
+    }
+
+    @Test("Interleaved upserts are not deleted as unscanned leftovers")
+    func progressiveFinishPreservesInterleavedUpsert() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libraryID = UUID()
+        let original = FileEntry(path: "/Lib/Recreated.wav", displayParentPath: "Lib", libraryID: libraryID, libraryName: "Lib", fileSize: 1024, modificationTime: 100)
+        try await index.syncLibrary(libraryID: libraryID, entries: [original])
+
+        let token = try await index.beginProgressiveScan(libraryID: libraryID)
+        let recreated = FileEntry(path: original.path, displayParentPath: original.displayParentPath, libraryID: libraryID, libraryName: original.libraryName, fileSize: 2048, modificationTime: 200)
+        #expect(try await index.applyFileDeltas(libraryID: libraryID, upserts: [recreated], deletes: [], retainingCachesUnder: []))
+
+        #expect(try await index.finishProgressiveScan(token: token, retainingCachesUnder: []) == false)
+        #expect(await index.fileCount(libraryID: libraryID) == 1)
+        let rows = try await index.search(query: SearchQuery("recreated"), activeLibraryIDs: [libraryID])
+        #expect(rows.count == 1 && rows[0].fileSize == 2048)
+    }
 
     @Test("Changed progressive rows are queued for analysis again")
     func changedProgressiveRescanQueuesReanalysis() async throws {

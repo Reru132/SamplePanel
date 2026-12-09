@@ -289,6 +289,7 @@ public actor SQLiteSearchIndex {
     private let databasePath: String
     private var stmtCache: [String: OpaquePointer] = [:]
     private struct ProgressiveScanState {
+        let libraryID: UUID
         var remainingExisting: [String: ExistingFileSignature]
         var upsertedCount = 0
     }
@@ -771,7 +772,7 @@ public actor SQLiteSearchIndex {
         let existing = try existingSignatures(libraryID: libraryID, directory: directory, db: db)
         var token = UUID()
         while activeProgressiveScans.keys.contains(token) { token = UUID() }
-        activeProgressiveScans[token] = ProgressiveScanState(remainingExisting: existing)
+        activeProgressiveScans[token] = ProgressiveScanState(libraryID: libraryID, remainingExisting: existing)
         return token
     }
 
@@ -801,6 +802,7 @@ public actor SQLiteSearchIndex {
             }
             try Task.checkCancellation()
         }
+        invalidateProgressiveScanPaths(changed)
         similarityGeneration &+= 1
         return true
     }
@@ -813,13 +815,13 @@ public actor SQLiteSearchIndex {
         var removed: [String] = []
         do {
             try Task.checkCancellation()
-            removed = Array(scanState.remainingExisting.keys)
-            guard !removed.isEmpty || scanState.upsertedCount >= 256 else {
+            let removalCandidates = Array(scanState.remainingExisting.keys)
+            guard !removalCandidates.isEmpty || scanState.upsertedCount >= 256 else {
                 activeProgressiveScans.removeValue(forKey: token)
                 return scanState.upsertedCount > 0
             }
             try Self.withTransaction(db: db) {
-                try deleteFileRows(paths: removed, db: db)
+                removed = try deleteOwnedFileRows(paths: removalCandidates, libraryID: scanState.libraryID, db: db)
                 try pruneAnalysisCaches(paths: removed.filter { path in !roots.contains { LibraryFolder.contains(path, under: $0) } }, db: db)
                 if !removed.isEmpty || scanState.upsertedCount >= 256 { try Self.execSQL("ANALYZE files;", db: db) }
                 try Task.checkCancellation()
@@ -850,6 +852,7 @@ public actor SQLiteSearchIndex {
             }
             try Task.checkCancellation()
         }
+        invalidateProgressiveScanPaths(upserts)
         similarityGeneration &+= 1
     }
 
@@ -951,6 +954,23 @@ public actor SQLiteSearchIndex {
         }
     }
 
+    /// Progressive scans release the actor between batches, so a nested library may claim ownership
+    /// of a row after the parent scan's initial snapshot. Delete only rows still owned by the scan's library.
+    private func deleteOwnedFileRows(paths: [String], libraryID: UUID, db: OpaquePointer) throws -> [String] {
+        guard !paths.isEmpty else { return [] }
+        let owner = libraryID.uuidString
+        var deleted: [String] = []
+        try withCachedStatement("DELETE FROM files WHERE path = ? AND library_id = ?;") { stmt in
+            for p in paths {
+                sqlite3_reset(stmt)
+                var b = SQLBinder(stmt: stmt); b.text(p); b.text(owner)
+                try Self.stepDone(stmt, db: db)
+                if sqlite3_changes(db) > 0 { deleted.append(p) }
+            }
+        }
+        return deleted
+    }
+
     private func pruneAnalysisCaches(paths: [String], db: OpaquePointer) throws {
         guard !paths.isEmpty else { return }
         try withCachedStatement("DELETE FROM file_metadata WHERE path = ?;") { mStmt in
@@ -964,6 +984,17 @@ public actor SQLiteSearchIndex {
                     var eb = SQLBinder(stmt: eStmt); eb.text(p)
                     try Self.stepDone(eStmt, db: db)
                 }
+            }
+        }
+    }
+
+    /// A successful upsert may represent a file recreated or reassigned after an in-progress scan
+    /// passed its location, so it must no longer be evidence of removal for that scan.
+    private func invalidateProgressiveScanPaths(_ entries: [FileEntry]) {
+        guard !activeProgressiveScans.isEmpty else { return }
+        for entry in entries where entry.isSupportedMusicFile {
+            for token in Array(activeProgressiveScans.keys) {
+                activeProgressiveScans[token]?.remainingExisting.removeValue(forKey: entry.path)
             }
         }
     }
