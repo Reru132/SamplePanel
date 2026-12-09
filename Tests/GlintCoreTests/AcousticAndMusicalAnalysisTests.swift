@@ -107,6 +107,42 @@ struct AcousticAndMusicalAnalysisTests {
         return out
     }
 
+    /// Two-bar loop whose kick pattern changes between bars and whose hats use swing and
+    /// deterministic microtiming. The complete two-bar cycle is exact, but individual bars do
+    /// not repeat, reproducing the weak-grid case that lag-domain stability gates often reject.
+    private func makeWeakGridDrumLoop(sr: Double = 44100, bpm: Double) -> [Float] {
+        let beatDur = 60.0 / bpm
+        let n = Int(sr * beatDur * 8.0)
+        var out = [Float](repeating: 0, count: n)
+        let k = makeKick(sr: sr, dur: 0.18)
+        let sn = makeSnare(sr: sr, dur: 0.18)
+        let h = makeHat(sr: sr, dur: 0.05)
+        func mix(_ src: [Float], at beat: Double, gain: Float) {
+            let microtiming = 0.006 * sin(beat * 3.7)
+            let start = Int((beat + microtiming) * beatDur * sr)
+            guard start >= 0 else { return }
+            for j in 0..<src.count where start + j < n { out[start + j] += src[j] * gain }
+        }
+        for bar in 0..<2 {
+            let b = Double(bar * 4)
+            mix(sn, at: b + 1.0, gain: 0.8)
+            mix(sn, at: b + 3.0, gain: 0.8)
+            for eighth in 0..<8 {
+                mix(h, at: b + Double(eighth) * 0.5 + (eighth % 2 == 1 ? 0.035 : 0.0), gain: 0.35)
+            }
+            if bar == 0 {
+                mix(k, at: b + 0.0, gain: 0.9)
+                mix(k, at: b + 2.0, gain: 0.85)
+                mix(k, at: b + 2.5, gain: 0.6)
+            } else {
+                mix(k, at: b + 0.0, gain: 0.9)
+                mix(k, at: b + 1.75, gain: 0.75)
+                mix(k, at: b + 2.75, gain: 0.65)
+            }
+        }
+        return out
+    }
+
     // MARK: - 1. Acoustic Similarity Quality (CreateMLComponents.AudioFeaturePrint)
 
     @Test("AudioFeaturePrint clusters kicks, 808s, snares, hats, pads, and drum loops cleanly and handles short & 45s long files")
@@ -766,7 +802,16 @@ struct AcousticAndMusicalAnalysisTests {
             #expect((res.bpmConfidence ?? 0) >= 0.50)
         }
 
-        // 2. Exact fractional BPM preservation (must NEVER round genuine fractional tempos to integers!)
+        // 2. Weak-grid two-bar performances: bar-to-bar variation and swing must not force
+        // tempo withholding when the complete cycle is periodic.
+        for bpm in [76.0, 96.0, 128.0] {
+            let s = makeWeakGridDrumLoop(bpm: bpm)
+            let res = MusicalAnalyzer.analyze(monoSamples: s, sampleRate: 44100, fileDuration: Double(s.count) / 44100.0)
+            #expect(res.bpm != nil && abs(res.bpm! - bpm) <= 0.5, "Weak-grid \(bpm) BPM got \(String(describing: res.bpm))")
+            #expect((res.bpmConfidence ?? 0) >= 0.50)
+        }
+
+        // 3. Exact fractional BPM preservation (must NEVER round genuine fractional tempos to integers!)
         for (fracBPM, bars, mode) in [(124.5, 2, "house"), (123.4, 2, "house"), (174.5, 4, "dnb")] {
             let s = mode == "house"
                 ? makeDrumLoop(bpm: fracBPM, bars: bars)
@@ -776,14 +821,14 @@ struct AcousticAndMusicalAnalysisTests {
             #expect(abs(res.bpm! - res.bpm!.rounded()) >= 0.2, "Fractional \(fracBPM) BPM was falsely rounded to integer \(String(describing: res.bpm))")
         }
 
-        // 3. Long >20s stem analyzed via 18s representative excerpt: uses exact fileDuration (30.0s), NOT 18.0s excerpt!
+        // 4. Long >20s stem analyzed via 18s representative excerpt: uses exact fileDuration (30.0s), NOT 18.0s excerpt!
         let full16Bar128 = makeDrumLoop(bpm: 128.0, bars: 16)
         let fullDur = Double(full16Bar128.count) / 44100.0 // 30.0s
         let excerpt18s = Array(full16Bar128.prefix(Int(44100.0 * 18.0)))
         let longRes = MusicalAnalyzer.analyze(monoSamples: excerpt18s, sampleRate: 44100, fileDuration: fullDur)
         #expect(longRes.bpm != nil && abs(longRes.bpm! - 128.0) <= 0.2)
 
-        // 4. Weak-transient loops: slow-attack chord progression pad & sidechained pumping pad
+        // 5. Weak-transient loops: slow-attack chord progression pad & sidechained pumping pad
         let slowPad120 = makeSlowPadProgression(bpm: 120.0, totalBeats: 16.0, beatsPerChord: 4.0, attackSec: 0.15)
         let slowPadRes = MusicalAnalyzer.analyze(monoSamples: slowPad120, sampleRate: 44100, fileDuration: Double(slowPad120.count) / 44100.0)
         #expect(slowPadRes.bpm != nil && abs(slowPadRes.bpm! - 120.0) <= 0.2, "Slow pad 120 BPM got \(String(describing: slowPadRes.bpm))")
@@ -815,6 +860,26 @@ struct AcousticAndMusicalAnalysisTests {
             + [Float](repeating: 0, count: Int(sr * 0.14))
         let paddedResult = MusicalAnalyzer.analyze(monoSamples: padded, sampleRate: sr, fileDuration: Double(padded.count) / sr)
         #expect(paddedResult.bpm.map { abs($0 - 128) <= 0.5 } == true)
+
+        // Weak-grid loops with arbitrary digital export padding must not be circularly wrapped
+        // into a nearby wrong tempo. Leading/both-side padding still has enough finite evidence
+        // for a correct low-confidence rescue; trailing-only padding may conservatively withhold.
+        var paddedWeakGridCorrect = 0
+        var paddedWeakGridCount = 0
+        for bpm in [76.0, 96.0, 128.0] {
+            let loop = makeWeakGridDrumLoop(sr: sr, bpm: bpm)
+            for (pre, post) in [(0.117, 0.0), (0.0, 0.213), (0.117, 0.213)] {
+                let paddedLoop = [Float](repeating: 0, count: Int(sr * pre)) + loop
+                    + [Float](repeating: 0, count: Int(sr * post))
+                let res = MusicalAnalyzer.analyze(monoSamples: paddedLoop, sampleRate: sr, fileDuration: Double(paddedLoop.count) / sr)
+                if let paddedBPM = res.bpm {
+                    #expect(abs(paddedBPM - bpm) <= 1.0, "Padded weak-grid \(bpm) BPM became \(paddedBPM)")
+                    if abs(paddedBPM - bpm) <= 1.0 { paddedWeakGridCorrect += 1 }
+                }
+                paddedWeakGridCount += 1
+            }
+        }
+        #expect(paddedWeakGridCorrect >= 6, "Only \(paddedWeakGridCorrect)/\(paddedWeakGridCount) padded weak-grid loops rescued")
 
         // 2. Acoustic vs fileDuration conflict: 124 BPM loop cropped to exact 128 BPM length (3.75s) -> trust acoustics (~124 BPM)!
         let conflict124 = Array(makeDrumLoop(sr: sr, bpm: 124.0, bars: 4).prefix(Int(sr * 3.75)))
