@@ -166,6 +166,7 @@ public final class StreamableStereoAudio: @unchecked Sendable {
     public let cacheKey: FileCacheKey
     let rolling: RollingStereoPCM?
     let previewGain = Atomic<Float>(1)
+    let measuredLoudnessGain = Atomic<Float>(1)
     let hasFinalLoudnessMeasurement = Atomic<Bool>(false)
     private let appendLock = NSLock()
     private var chunks: [StereoChunk] = []
@@ -226,7 +227,7 @@ public final class StreamableStereoAudio: @unchecked Sendable {
     }
 
     @discardableResult
-    func measureRetainedLoudnessAndPublish() -> PreviewLoudnessMeasurement? {
+    func measureRetainedLoudness() -> PreviewLoudnessMeasurement? {
         guard rolling == nil, isFullyLoaded else { return nil }
         let snapshot = chunkSnapshot()
         let meter = IntegratedLoudnessMeter(sampleRate: sampleRate)
@@ -235,6 +236,13 @@ public final class StreamableStereoAudio: @unchecked Sendable {
         }
         let measured = meter.measurement()
         guard measured.measuredFrames == snapshot.totalFrames else { return nil }
+        return measured
+    }
+
+    @discardableResult
+    func measureRetainedLoudnessAndPublish() -> PreviewLoudnessMeasurement? {
+        guard let measured = measureRetainedLoudness() else { return nil }
+        measuredLoudnessGain.store(measured.targetGain, ordering: .releasing)
         previewGain.store(measured.targetGain, ordering: .releasing)
         hasFinalLoudnessMeasurement.store(true, ordering: .releasing)
         return measured

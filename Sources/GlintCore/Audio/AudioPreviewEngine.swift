@@ -422,10 +422,8 @@ public final class AudioPreviewEngine: @unchecked Sendable {
     }
 
     private func measureActiveAudioLoudness(_ audio: StreamableStereoAudio) {
-        guard audio.rolling != nil else {
-            waveformQueue.async { [weak audio] in
-                audio?.measureRetainedLoudnessAndPublish()
-            }
+        if audio.hasFinalLoudnessMeasurement.load(ordering: .acquiring) {
+            audio.previewGain.store(audio.measuredLoudnessGain.load(ordering: .acquiring), ordering: .releasing)
             return
         }
         let context: (request: AudioRequest, decision: TempoAdaptationDecision)? = state.withLock { s in
@@ -444,8 +442,35 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                                        loudnessMatchingEnabled: true)
             return (request, decision)
         }
-        if let context {
+        guard let context else { return }
+        let key = loudnessKey(fileKey: audio.cacheKey, sampleRate: audio.sampleRate, decision: context.decision)
+        if let cachedGain = loudnessGainCache.value(forKey: key) {
+            audio.measuredLoudnessGain.store(cachedGain, ordering: .releasing)
+            audio.previewGain.store(cachedGain, ordering: .releasing)
+            audio.hasFinalLoudnessMeasurement.store(true, ordering: .releasing)
+            return
+        }
+        if audio.rolling != nil {
             startRollingLoudnessScan(for: context.request, decision: context.decision, audio: audio)
+        } else {
+            waveformQueue.async { [weak self, weak audio] in
+                guard let self, let audio,
+                      let measured = audio.measureRetainedLoudness() else { return }
+                self.acceptRetainedLoudnessMeasurement(measured, for: audio, key: key)
+            }
+        }
+    }
+
+    private func acceptRetainedLoudnessMeasurement(
+        _ measured: PreviewLoudnessMeasurement, for audio: StreamableStereoAudio,
+        key: PreviewLoudnessCacheKey
+    ) {
+        let target = measured.targetGain
+        audio.measuredLoudnessGain.store(target, ordering: .releasing)
+        audio.hasFinalLoudnessMeasurement.store(true, ordering: .releasing)
+        loudnessGainCache.setValue(target, forKey: key, cost: 1)
+        if isLoudnessMatchingEnabled {
+            audio.previewGain.store(target, ordering: .releasing)
         }
     }
 
@@ -836,11 +861,16 @@ public final class AudioPreviewEngine: @unchecked Sendable {
             if let hit {
                 if req.loudnessMatchingEnabled && !hit.hasFinalLoudnessMeasurement.load(ordering: .acquiring) {
                     if let cachedLoudnessGain {
-                        hit.previewGain.store(cachedLoudnessGain, ordering: .releasing)
+                        hit.measuredLoudnessGain.store(cachedLoudnessGain, ordering: .releasing)
+                        if self.isLoudnessMatchingEnabled {
+                            hit.previewGain.store(cachedLoudnessGain, ordering: .releasing)
+                        }
                         hit.hasFinalLoudnessMeasurement.store(true, ordering: .releasing)
                     } else {
-                        self.waveformQueue.async { [weak hit] in
-                            hit?.measureRetainedLoudnessAndPublish()
+                        self.waveformQueue.async { [weak self, weak hit] in
+                            guard let self, let hit,
+                                  let measured = hit.measureRetainedLoudness() else { return }
+                            self.acceptRetainedLoudnessMeasurement(measured, for: hit, key: loudnessKey)
                         }
                     }
                 }
@@ -870,6 +900,7 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                                 forKey: self.loudnessKey(fileKey: key, sampleRate: sampleRate, decision: finalDecision)
                             )
                         },
+                        loudnessGainApplicationEnabled: { [weak self] in self?.isLoudnessMatchingEnabled ?? false },
                         present: { [weak self] audio, finalDecision, start, isLong, sourceDuration in
                             guard let self else { return }
                             let published = self.publishAudio(audio, sourceDuration: sourceDuration, wave: wave,
@@ -886,7 +917,7 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                             if req.loudnessMatchingEnabled,
                                audio.hasFinalLoudnessMeasurement.load(ordering: .acquiring) {
                                 self.loudnessGainCache.setValue(
-                                    audio.previewGain.load(ordering: .acquiring),
+                                    audio.measuredLoudnessGain.load(ordering: .acquiring),
                                     forKey: self.loudnessKey(fileKey: key, sampleRate: sampleRate, decision: finalDecision),
                                     cost: 1
                                 )
@@ -901,8 +932,20 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                             }
                         },
                         completed: { [weak self] audio, finalDecision in
+                            guard let self else { return }
+                            if self.isLoudnessMatchingEnabled,
+                               !audio.hasFinalLoudnessMeasurement.load(ordering: .acquiring) {
+                                waveformQueue.async { [weak self, weak audio] in
+                                    guard let self, self.isLoudnessMatchingEnabled,
+                                          let audio, let measured = audio.measureRetainedLoudness() else { return }
+                                    self.acceptRetainedLoudnessMeasurement(
+                                        measured, for: audio,
+                                        key: self.loudnessKey(fileKey: key, sampleRate: sampleRate, decision: finalDecision)
+                                    )
+                                }
+                            }
                             if wave == nil, Self.canReuseSourcePCM(audio, decision: finalDecision) {
-                                self?.finishPCMOverview(for: audio)
+                                self.finishPCMOverview(for: audio)
                             }
                         })
                 } catch AudioTimeStretchError.cancelled {
@@ -917,6 +960,7 @@ public final class AudioPreviewEngine: @unchecked Sendable {
     static func decodeAudio(
         _ request: AudioRequest, original: StreamableStereoAudio?, keepGoing: @escaping () -> Bool, shouldContinueLoop: @escaping () -> Bool,
         cachedLoudnessGain: (TempoAdaptationDecision) -> Float? = { _ in nil },
+        loudnessGainApplicationEnabled: () -> Bool = { true },
         present: @escaping (StreamableStereoAudio, TempoAdaptationDecision, Int, Bool, TimeInterval) -> Void,
         cache: (StreamableStereoAudio, TempoAdaptationDecision) -> Void, completed: (StreamableStereoAudio, TempoAdaptationDecision) -> Void
     ) throws {
@@ -954,7 +998,10 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                                           metadata: metadata, cacheKey: request.fileKey, rolling: rolling)
         let cachedFinalLoudnessGain = cachedLoudnessGain(decision)
         if let cachedFinalLoudnessGain {
-            audio.previewGain.store(cachedFinalLoudnessGain, ordering: .releasing)
+            audio.measuredLoudnessGain.store(cachedFinalLoudnessGain, ordering: .releasing)
+            if loudnessGainApplicationEnabled() {
+                audio.previewGain.store(cachedFinalLoudnessGain, ordering: .releasing)
+            }
             audio.hasFinalLoudnessMeasurement.store(true, ordering: .releasing)
         }
         if isLong && !request.autoPlay {
@@ -978,8 +1025,11 @@ public final class AudioPreviewEngine: @unchecked Sendable {
             // A partial file cannot yet prove that a boost is peak-safe. Loud portions can still
             // be attenuated immediately; boosts wait for the complete first pass and measured peak.
             if !final { target = min(target, 1) }
-            audio.previewGain.store(target, ordering: .releasing)
+            audio.measuredLoudnessGain.store(target, ordering: .releasing)
             if final { audio.hasFinalLoudnessMeasurement.store(true, ordering: .releasing) }
+            if loudnessGainApplicationEnabled() {
+                audio.previewGain.store(target, ordering: .releasing)
+            }
         }
 
         func recordLoudness(left: UnsafeBufferPointer<Float>, right: UnsafeBufferPointer<Float>) {
@@ -1134,8 +1184,11 @@ public final class AudioPreviewEngine: @unchecked Sendable {
                 guard reachedEOF else { return }
                 let measured = meter.measurement()
                 guard measured.measuredFrames > 0 else { return }
-                audio.previewGain.store(measured.targetGain, ordering: .releasing)
+                audio.measuredLoudnessGain.store(measured.targetGain, ordering: .releasing)
                 audio.hasFinalLoudnessMeasurement.store(true, ordering: .releasing)
+                if self.isLoudnessMatchingEnabled {
+                    audio.previewGain.store(measured.targetGain, ordering: .releasing)
+                }
                 self.loudnessGainCache.setValue(
                     measured.targetGain,
                     forKey: self.loudnessKey(fileKey: request.fileKey, sampleRate: request.sampleRate, decision: decision),
