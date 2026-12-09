@@ -61,7 +61,11 @@ if [[ "$CONFIG" == release ]]; then
     strip -x "$APP/Contents/MacOS/$APP_NAME"
 fi
 codesign --force --sign - --entitlements "$ROOT_DIR/Resources/Glint.entitlements" "$APP"
-codesign --verify --strict "$APP"
+if [[ "$CONFIG" == release ]]; then
+    "$ROOT_DIR/scripts/check-release-signature.sh" "$APP"
+else
+    codesign --verify --strict "$APP"
+fi
 
 # Don't disturb an existing build when compilation, packaging or signing fails.
 rm -rf "$APP_DIR"
