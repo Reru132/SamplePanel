@@ -138,7 +138,7 @@ public final class WaveformGenerator: @unchecked Sendable {
         let framesPerBin = Double(totalFrames) / Double(bins)
 
         // Read every frame sequentially. Sparse sampling misses short transients; sequential
-        // vectorized decoding makes the overview truthful without random-access decoder resets.
+        // vectorized decoding makes the overview truthful without depending on seek behavior.
         while framesRead < totalFrames {
             if isCancelled() { return nil }
             let toRead = AVAudioFrameCount(min(AVAudioFramePosition(chunkCapacity), totalFrames - framesRead))
