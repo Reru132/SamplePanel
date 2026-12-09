@@ -953,13 +953,15 @@ private final class HoverPCMProbe: Sendable {
         start.store(mach_absolute_time(), ordering: .releasing)
     }
 
-    func record(_ pcm: AVReadOnlyAudioPCMBuffer, time: AVAudioTime) {
+    func record(_ pcm: AVAudioPCMBuffer, time: AVAudioTime) {
         let began = start.load(ordering: .acquiring)
         guard began > 0, onset.load(ordering: .relaxed) == 0, time.isHostTimeValid,
               pcm.format.channelCount == 2, pcm.stride == 1,
-              case let .float(left) = pcm.channelData(0), case let .float(right) = pcm.channelData(1) else { return }
+              let channels = pcm.floatChannelData else { return }
+        let left = channels[0]
+        let right = channels[1]
         let callbackTime = mach_absolute_time()
-        for frame in 0..<pcm.frameLength where max(abs(left[frame]), abs(right[frame])) >= 0.00001 {
+        for frame in 0..<Int(pcm.frameLength) where max(abs(left[frame]), abs(right[frame])) >= 0.00001 {
             let hostTime = time.hostTime + AVAudioTime.hostTime(forSeconds: Double(frame) / pcm.format.sampleRate)
             guard start.load(ordering: .acquiring) == began else { return }
             delivered.store(callbackTime, ordering: .relaxed)

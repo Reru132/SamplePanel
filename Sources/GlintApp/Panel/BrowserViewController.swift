@@ -247,7 +247,9 @@ public final class BrowserViewController: NSViewController, NSTextFieldDelegate,
 
         // One unmodified native material. AppKit owns tint, transparency and accessibility adaptation.
         panelGlass.style = .regular
-        panelGlass.effectIsInteractive = false
+        if #available(macOS 27.0, *) {
+            panelGlass.effectIsInteractive = false
+        }
         panelGlass.cornerRadius = PanelStyle.panelCornerRadius
         surface.translatesAutoresizingMaskIntoConstraints = false
         panelGlass.contentView = surface

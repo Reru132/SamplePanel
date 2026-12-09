@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "SamplePanel",
     platforms: [
-        .macOS(.v27)
+        .macOS(.v26)
     ],
     products: [
         .library(

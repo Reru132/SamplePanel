@@ -307,11 +307,13 @@ struct AudioPlaybackPCMTests {
 
         deinit { l.deallocate(); r.deallocate() }
 
-        func append(_ pcm: AVReadOnlyAudioPCMBuffer) {
+        func append(_ pcm: AVAudioPCMBuffer) {
             let at = count.load(ordering: .relaxed)
-            let length = min(pcm.frameLength, 1_048_576 - at)
+            let length = min(Int(pcm.frameLength), 1_048_576 - at)
             guard length > 0, pcm.format.channelCount == 2, pcm.stride == 1,
-                  case let .float(left) = pcm.channelData(0), case let .float(right) = pcm.channelData(1) else { return }
+                  let channels = pcm.floatChannelData else { return }
+            let left = channels[0]
+            let right = channels[1]
             for i in 0..<length { l[at + i] = left[i]; r[at + i] = right[i] }
             count.store(at + length, ordering: .releasing)
         }

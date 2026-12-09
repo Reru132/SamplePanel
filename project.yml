@@ -2,7 +2,7 @@ name: SamplePanel
 options:
   bundleIdPrefix: com.glint
   deploymentTarget:
-    macOS: "27.0"
+    macOS: "26.0"
   xcodeVersion: "27.2"
   minimumXcodeGenVersion: "2.46.0"
   createIntermediateGroups: true
@@ -11,7 +11,7 @@ attributes:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MACOSX_DEPLOYMENT_TARGET: "27.0"
+    MACOSX_DEPLOYMENT_TARGET: "26.0"
     ARCHS: arm64
     ONLY_ACTIVE_ARCH: NO
     ENABLE_HARDENED_RUNTIME: NO

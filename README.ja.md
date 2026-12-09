@@ -6,7 +6,7 @@ SamplePanel は、音声サンプルや MIDI ファイルを探して試聴し�
 
 ## インストール
 
-**macOS 27.0 以降**を搭載した **Apple シリコン Mac** が必要です。Intel Mac には対応していません。
+現在のソースは **macOS 26.0 以降**を搭載した **Apple シリコン Mac** に対応します。Intel Mac には対応していません。`v0.1.0-beta.1` の配布物は macOS 26 対応前のビルドなので、引き続き macOS 27.0 が必要です。
 
 [初回ベータのリリース](https://github.com/Reru132/SamplePanel/releases/tag/v0.1.0-beta.1)から `SamplePanel-v0.1.0-beta.1-macos-arm64.zip` をダウンロードして展開し、`SamplePanel.app` を「アプリケーション」フォルダに移して Finder から開いてください。ZIP の SHA-256 はリリースノートに記載しています。
 

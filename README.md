@@ -6,7 +6,7 @@ SamplePanel is a macOS menu bar app for browsing and auditioning audio samples a
 
 ## Install
 
-Requires **macOS 27.0 or later** on an **Apple silicon Mac**. Intel Macs are not supported.
+The current source supports **macOS 26.0 or later** on an **Apple silicon Mac**. Intel Macs are not supported. The `v0.1.0-beta.1` archive predates macOS 26 support and still requires macOS 27.0.
 
 Download `SamplePanel-v0.1.0-beta.1-macos-arm64.zip` from the [first beta release](https://github.com/Reru132/SamplePanel/releases/tag/v0.1.0-beta.1), unzip it, move `SamplePanel.app` to Applications, and try opening it in Finder. The release notes include the ZIP's SHA-256 checksum.
 

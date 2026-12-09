@@ -149,7 +149,7 @@ private final class AudioOutputHost: @unchecked Sendable {
             }
             self.sourceNode = node
             engine.attach(node)
-            _ = try? engine.connectNode(node, to: engine.mainMixerNode, format: renderFormat)
+            connect(node, to: engine.mainMixerNode, format: renderFormat)
             if manualSampleRate != nil {
                 do { try engine.enableManualRenderingMode(.offline, format: renderFormat, maximumFrameCount: 16384) }
                 catch { engine.detach(node); sourceNode = nil; return false }
@@ -161,8 +161,8 @@ private final class AudioOutputHost: @unchecked Sendable {
             let (melodic, percussion) = midiPlayer.ensureSamplers()
             if melodic.engine !== engine { engine.attach(melodic) }
             if percussion.engine !== engine { engine.attach(percussion) }
-            _ = try? engine.connectNode(melodic, to: engine.mainMixerNode, format: nil)
-            _ = try? engine.connectNode(percussion, to: engine.mainMixerNode, format: nil)
+            connect(melodic, to: engine.mainMixerNode, format: nil)
+            connect(percussion, to: engine.mainMixerNode, format: nil)
             midiPlayer.volume = volume
             midiSamplersAttached = true
         }
@@ -218,15 +218,30 @@ private final class AudioOutputHost: @unchecked Sendable {
         try queue.sync { try engine.renderOffline(AVAudioFrameCount(frames), to: buffer) }
     }
 
+    private func connect(_ node: AVAudioNode, to destination: AVAudioNode, format: AVAudioFormat?) {
+        if #available(macOS 27.0, *) {
+            _ = try? engine.connectNode(node, to: destination, format: format)
+        } else {
+            engine.connect(node, to: destination, format: format)
+        }
+    }
+
     #if GLINT_UI_TEST_HOOKS
-    func installDevicePCMTap(volume: Float, _ consume: @escaping @Sendable (AVReadOnlyAudioPCMBuffer, AVAudioTime) -> Void) -> AVAudioFormat? {
+    func installDevicePCMTap(volume: Float, _ consume: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void) -> AVAudioFormat? {
         queue.sync {
             guard ensureRunningLocked(needsMIDI: false, volume: volume), manualSampleRate == nil else { return nil }
             let mixer = engine.mainMixerNode
             let format = mixer.outputFormat(forBus: 0)
             guard format.channelCount == 2, format.commonFormat == .pcmFormatFloat32, !format.isInterleaved else { return nil }
-            do { try mixer.installAudioTap(onBus: 0, bufferSize: 1024, format: nil, tapProvider: consume) }
-            catch { return nil }
+            if #available(macOS 27.0, *) {
+                do {
+                    try mixer.installAudioTap(onBus: 0, bufferSize: 1024, format: nil) { pcm, time in
+                        consume(AVAudioPCMBuffer(copying: pcm), time)
+                    }
+                } catch { return nil }
+            } else {
+                mixer.installTap(onBus: 0, bufferSize: 1024, format: nil, block: consume)
+            }
             return format
         }
     }
@@ -551,7 +566,7 @@ public final class AudioPreviewEngine: @unchecked Sendable {
     }
 
     #if GLINT_UI_TEST_HOOKS
-    public func installDevicePCMTap(_ consume: @escaping @Sendable (AVReadOnlyAudioPCMBuffer, AVAudioTime) -> Void) -> AVAudioFormat? {
+    public func installDevicePCMTap(_ consume: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void) -> AVAudioFormat? {
         host.installDevicePCMTap(volume: volume, consume)
     }
 

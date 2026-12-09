@@ -134,7 +134,7 @@ PR の包絡・帯域記述子は共有打音の順位を改善するが、別�
 
 物理 footprint 中央値は、可視・再生なしで v5 33.06 → v6 33.44 MiB、ループ試聴中で34.19 → 34.36 MiB。小標本で差の向きが混在し、実用上の一貫した悪化は見られなかった。大規模ライブラリの解析中における表示／発音の測定ではない。
 
-**検証:** v6 の隔離 SwiftPM Debug／Release 各141テスト・20スイート成功。ASan の DSP・移行・順位の対象7テスト成功。FeaturePrint まで含めた広い ASan 実行は `.noFeaturesProduced` と計測用 footprint 上限で未通過（通常の Debug／Release は成功し、古い埋め込みの再解析も Release で単独再確認）。SwiftPM Release バンドル arm64／最低 macOS 27.0、strict 署名検証、および Xcode Release ビルド成功。このソース更新では既存のタグと Release を変更しない。計測は一時 DB・設定で行い、実ユーザーのライブラリと設定を変更しない。
+**検証:** v6 の隔離 SwiftPM Debug／Release 各141テスト・20スイート成功。ASan の DSP・移行・順位の対象7テスト成功。FeaturePrint まで含めた広い ASan 実行は `.noFeaturesProduced` と計測用 footprint 上限で未通過（通常の Debug／Release は成功し、古い埋め込みの再解析も Release で単独再確認）。v6 統合時の SwiftPM Release バンドルは arm64／最低 macOS 27.0 で、strict 署名検証および Xcode Release ビルドに成功。このソース更新では既存のタグと Release を変更しない。計測は一時 DB・設定で行い、実ユーザーのライブラリと設定を変更しない。
 
 ## 評価データの出典
 
