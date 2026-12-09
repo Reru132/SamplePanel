@@ -5,7 +5,7 @@ import Synchronization
 import Testing
 @testable import GlintCore
 
-@Suite("Preview loudness measurement and gain")
+@Suite("Preview loudness measurement and gain", .serialized)
 struct LoudnessMatchingTests {
     private func measured(_ left: [Float], _ right: [Float], sampleRate: Double = 48_000) -> PreviewLoudnessMeasurement {
         let meter = IntegratedLoudnessMeter(sampleRate: sampleRate)
@@ -377,7 +377,7 @@ struct LoudnessMatchingTests {
         }
     }
 
-    @Test("Manual engine preview applies the measured gain to actual offline-rendered PCM", .serialized)
+    @Test("Manual engine preview applies the measured gain to actual offline-rendered PCM")
     func enginePreviewLoudnessOfflinePCM() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glint-loudness-engine-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -421,7 +421,7 @@ struct LoudnessMatchingTests {
         #expect(maxError < 0.0001, "engine output max error \(maxError)")
     }
 
-    @Test("Rolling engine playback receives a complete early scan instead of waiting for end-of-file", .serialized)
+    @Test("Rolling engine playback receives a complete early scan instead of waiting for end-of-file")
     func rollingEngineEarlyLoudnessScan() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glint-loudness-scan-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -458,7 +458,7 @@ struct LoudnessMatchingTests {
         #expect(seeked.previewGain.load(ordering: .acquiring) == scannedGain)
     }
 
-    @Test("Rolling BPM-adapted playback is measured through the actual time-stretch render path", .serialized)
+    @Test("Rolling BPM-adapted playback is measured through the actual time-stretch render path")
     func rollingStretchedEngineEarlyLoudnessScan() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glint-loudness-scan-stretch-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
