@@ -16,7 +16,7 @@ SamplePanel は **Apple シリコン Mac** の最新世代の macOS を対象と
 
 1. メニューバーのアイコンから **Open SamplePanel** を選びます。**Locations** でフォルダを閲覧できます。フォルダを検索対象にするには、メニューバーから **Add Library Folder…** を選びます。
 2. ファイル名で検索するか、`loop bpm:120-140`、`vocal key:Am -wet`、`type:midi` などのフィルタを使います。パネル表示中は `⌘F` で検索欄へ移動、`⌘K` で検索範囲を切り替え、編集中やポップオーバー表示中でなければ `Esc` でパネルを閉じます。
-3. **Hover** または **Select** で試聴します。**Preview BPM Sync** は MIDI と条件を満たす音声の試聴テンポだけを変更します。ファイルを DAW にドラッグするときは、試聴テンポに関係なく元のファイルを渡します。
+3. **Hover** または **Select** で試聴します。**Preview BPM Sync** は MIDI と条件を満たす音声の試聴テンポだけを変更します。**Match Preview Loudness** は初期状態で有効で、試聴ゲインだけを調整します。元ファイルやドラッグ＆ドロップで渡す音声は変更せず、**Settings… → General** で無効にできます。ファイルを DAW にドラッグするときは、試聴テンポに関係なく元のファイルを渡します。
 
 **4本指タップ**で開くには、**Settings… → General → Allowed Apps Only** で DAW を追加するか、**All Apps (Global)** を選びます。初期状態の許可リストは空です。4本指タップは macOS の非公開 API を使用しているため、OS や機器によって動作しない場合があります。その場合もメニューバーから開けます。
 

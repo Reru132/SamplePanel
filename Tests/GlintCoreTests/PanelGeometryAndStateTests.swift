@@ -131,15 +131,21 @@ struct PanelGeometryAndStateTests {
         let decodedLegacy = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
         #expect(decodedLegacy.panelPositionMode == .screenCenter)
         #expect(decodedLegacy.allowedApps.count == 1)
+        #expect(decodedLegacy.previewLoudnessMatchingEnabled)
 
-        // Persistence round-trip for cursorCentered
+        // Persistence round-trip for cursorCentered and loudness matching
         let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("glint_pos_settings_\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: tmpURL) }
         let store1 = SettingsStore(storageURL: tmpURL)
         #expect(store1.settings.panelPositionMode == .screenCenter)
-        store1.update { $0.panelPositionMode = .cursorCentered }
+        #expect(store1.settings.previewLoudnessMatchingEnabled)
+        store1.update {
+            $0.panelPositionMode = .cursorCentered
+            $0.previewLoudnessMatchingEnabled = false
+        }
         let store2 = SettingsStore(storageURL: tmpURL)
         #expect(store2.settings.panelPositionMode == .cursorCentered)
+        #expect(!store2.settings.previewLoudnessMatchingEnabled)
     }
 
     @Test("PanelStateMachine enforces tap gating, drag hide, drop finalization, and cancel restore")

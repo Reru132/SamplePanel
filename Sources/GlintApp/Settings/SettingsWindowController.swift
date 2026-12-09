@@ -166,6 +166,11 @@ private struct SettingsRootView: View {
                     Slider(value: $vm.swipePercent, in: 3...12, step: 0.5, onEditingChanged: vm.finishTuning)
                 }
             }
+            Section("Audio Preview") {
+                Toggle("Match Preview Loudness", isOn: vm.binding(\.previewLoudnessMatchingEnabled))
+                Text("Reduces loud previews and safely lifts quieter files after measuring their peaks. Source files and drag & drop are never modified.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }.formStyle(.grouped)
     }
 }

@@ -70,6 +70,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var tapConfig: FourFingerTapConfig
     public var launchAtLogin: Bool
     public var backgroundAnalysisEnabled: Bool
+    public var previewLoudnessMatchingEnabled: Bool
 
     public init(
         activationMode: ActivationMode = .allowlist,
@@ -78,7 +79,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         libraries: [LibraryFolder] = [],
         tapConfig: FourFingerTapConfig = FourFingerTapConfig(),
         launchAtLogin: Bool = false,
-        backgroundAnalysisEnabled: Bool = true
+        backgroundAnalysisEnabled: Bool = true,
+        previewLoudnessMatchingEnabled: Bool = true
     ) {
         self.activationMode = activationMode
         self.panelPositionMode = panelPositionMode
@@ -87,6 +89,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.tapConfig = tapConfig
         self.launchAtLogin = launchAtLogin
         self.backgroundAnalysisEnabled = backgroundAnalysisEnabled
+        self.previewLoudnessMatchingEnabled = previewLoudnessMatchingEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -98,7 +101,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
             libraries: try c.decodeIfPresent([LibraryFolder].self, forKey: .libraries) ?? [],
             tapConfig: try c.decodeIfPresent(FourFingerTapConfig.self, forKey: .tapConfig) ?? FourFingerTapConfig(),
             launchAtLogin: try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false,
-            backgroundAnalysisEnabled: try c.decodeIfPresent(Bool.self, forKey: .backgroundAnalysisEnabled) ?? true
+            backgroundAnalysisEnabled: try c.decodeIfPresent(Bool.self, forKey: .backgroundAnalysisEnabled) ?? true,
+            previewLoudnessMatchingEnabled: try c.decodeIfPresent(Bool.self, forKey: .previewLoudnessMatchingEnabled) ?? true
         )
     }
 

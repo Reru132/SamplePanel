@@ -38,6 +38,10 @@ public final class AudioVoiceRenderer: @unchecked Sendable {
         var lastL: Float = 0
         var lastR: Float = 0
         var rebuffering = false
+        var previewGain: Float = 1
+        var previewGainTarget: Float = 1
+        var previewGainStep: Float = 0
+        var previewGainRampRemaining = 0
     }
 
     // Mutated only by control threads. Never taken from render().
@@ -182,6 +186,47 @@ public final class AudioVoiceRenderer: @unchecked Sendable {
         if flags != 0 { notifications.or(data: flags) }
     }
 
+    @inline(__always)
+    private static func applyVolumeAndPreviewGain(
+        to left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>, count: Int,
+        voice: inout Voice, targetPreviewGain: Float, volume: Float, sampleRate: Double
+    ) {
+        guard count > 0 else { return }
+        let target = targetPreviewGain.isFinite && targetPreviewGain > 0 ? targetPreviewGain : 1
+        if !voice.previewGain.isFinite || voice.previewGain <= 0 {
+            voice.previewGain = target
+            voice.previewGainTarget = target
+            voice.previewGainRampRemaining = 0
+        }
+        if abs(target - voice.previewGainTarget) >= 0.000_01 {
+            let rampFrames = max(1, Int(sampleRate * 0.08))
+            voice.previewGainTarget = target
+            voice.previewGainStep = (target - voice.previewGain) / Float(rampFrames)
+            voice.previewGainRampRemaining = rampFrames
+        }
+        if voice.previewGainRampRemaining == 0 {
+            voice.previewGain = target
+            let combined = volume * target
+            guard combined != 1 else { return }
+            for i in 0..<count {
+                left[i] *= combined
+                right[i] *= combined
+            }
+            return
+        }
+
+        for i in 0..<count {
+            if voice.previewGainRampRemaining > 0 {
+                voice.previewGain += voice.previewGainStep
+                voice.previewGainRampRemaining -= 1
+                if voice.previewGainRampRemaining == 0 { voice.previewGain = voice.previewGainTarget }
+            }
+            let combined = volume * voice.previewGain
+            left[i] *= combined
+            right[i] *= combined
+        }
+    }
+
     // Finish all borrowed accesses before transferring the retirement chain to the main thread.
     @inline(never)
     private func renderBlock(_ count: Int, _ outL: UnsafeMutablePointer<Float>, _ outR: UnsafeMutablePointer<Float>)
@@ -222,7 +267,11 @@ public final class AudioVoiceRenderer: @unchecked Sendable {
             }
             if let audio = command.audio {
                 let frame = command.position.load(ordering: .relaxed) - (audio.rolling?.timelineOffset ?? 0)
-                active = Voice(command: unmanaged, frame: frame, rampInRemaining: command.fadeIn, rampInTotal: command.fadeIn)
+                var voice = Voice(command: unmanaged, frame: frame, rampInRemaining: command.fadeIn, rampInTotal: command.fadeIn)
+                let initialPreviewGain = audio.previewGain.load(ordering: .acquiring)
+                voice.previewGain = initialPreviewGain
+                voice.previewGainTarget = initialPreviewGain
+                active = voice
             } else {
                 active = nil
                 retire(unmanaged)
@@ -251,18 +300,17 @@ public final class AudioVoiceRenderer: @unchecked Sendable {
                                         count: count - written, left: outL + written, right: outR + written)
                 let end = written + result.copied
                 while written < end && voice.rampInRemaining > 0 {
-                    let rampGain = volume * Float(voice.rampInTotal - voice.rampInRemaining) / Float(voice.rampInTotal)
+                    let rampGain = volume * voice.previewGain * Float(voice.rampInTotal - voice.rampInRemaining) / Float(voice.rampInTotal)
                     outL[written] *= rampGain
                     outR[written] *= rampGain
                     voice.rampInRemaining -= 1
                     written += 1
                 }
-                if volume != 1 {
-                    for i in written..<end {
-                        outL[i] *= volume
-                        outR[i] *= volume
-                    }
-                }
+                Self.applyVolumeAndPreviewGain(
+                    to: outL + written, outR + written, count: end - written,
+                    voice: &voice, targetPreviewGain: audio.previewGain.load(ordering: .relaxed),
+                    volume: volume, sampleRate: command.sampleRate
+                )
                 if result.copied > 0 { voice.lastL = outL[end - 1]; voice.lastR = outR[end - 1] }
                 written = end
                 voice.frame += result.copied
@@ -316,7 +364,7 @@ public final class AudioVoiceRenderer: @unchecked Sendable {
                 let read = audio.read(start: old.frame, cycleStart: old.cycleStart, cursor: &old.chunk,
                                       count: want, left: scratchL, right: scratchR)
                 for i in 0..<read.copied {
-                    let g = volume * Float(old.fadeOutRemaining - i) / Float(old.fadeOutTotal)
+                    let g = volume * old.previewGain * Float(old.fadeOutRemaining - i) / Float(old.fadeOutTotal)
                     outL[offset + i] += scratchL[i] * g
                     outR[offset + i] += scratchR[i] * g
                 }

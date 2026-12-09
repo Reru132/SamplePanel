@@ -16,7 +16,7 @@ The app is ad-hoc signed, not Developer ID signed or notarized. Gatekeeper may b
 
 1. Choose **Open SamplePanel** from the menu bar icon. Browse folders under **Locations**, or choose **Add Library Folder…** from the menu bar to index a folder for search.
 2. Search by name or use filters such as `loop bpm:120-140`, `vocal key:Am -wet`, or `type:midi`. While the panel is open, `⌘F` focuses search, `⌘K` switches search scope, and `Esc` closes the panel when no edit or popover is active.
-3. Choose **Hover** or **Select** to preview files. **Preview BPM Sync** adjusts audition tempo for MIDI and eligible audio only. Drag files from the list into your DAW; the original files are used regardless of the preview tempo.
+3. Choose **Hover** or **Select** to preview files. **Preview BPM Sync** adjusts audition tempo for MIDI and eligible audio only. **Match Preview Loudness** is on by default and only adjusts audition gain; it never modifies source files or drag-and-drop payloads, and can be turned off in **Settings… → General**. Drag files from the list into your DAW; the original files are used regardless of the preview tempo.
 
 To open the panel with a **four-finger tap**, add your DAW under **Settings… → General → Allowed Apps Only**, or choose **All Apps (Global)**. The default allowed-app list is empty. The gesture uses a private macOS API and may stop working on some macOS versions or devices; the menu bar works without it.
 

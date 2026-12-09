@@ -24,6 +24,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        audioEngine.isLoudnessMatchingEnabled = settingsStore.settings.previewLoudnessMatchingEnabled
 
         do {
             #if GLINT_UI_TEST_HOOKS
@@ -75,7 +76,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.updateMultitouchListeningState()
+                guard let self else { return }
+                self.audioEngine.isLoudnessMatchingEnabled = self.settingsStore.settings.previewLoudnessMatchingEnabled
+                self.updateMultitouchListeningState()
             }
         }
         setupStatusBarItem()
