@@ -1,6 +1,6 @@
 # SamplePanel 試聴・実行環境 — PR #2–#5 の比較と統合
 
-比較起点は `a72738e`（音楽解析 v6 統合後の `main`）。PR 本文、追記の UI 検証、実装とテストを確認した。比較した head は [#2](https://github.com/Reru132/SamplePanel/pull/2) `12fab0b`、[#3](https://github.com/Reru132/SamplePanel/pull/3) `56d6bf3`、[#4](https://github.com/Reru132/SamplePanel/pull/4) `bfad494`、[#5](https://github.com/Reru132/SamplePanel/pull/5) `dd6c3f7`。ローカル作業であり、PR の merge/close、公開タグ・配布物の変更は行っていない。
+比較起点は `a72738e`（音楽解析 v6 統合後の `main`）。PR 本文、追記の UI 検証、実装とテストを確認した。比較した head は [#2](https://github.com/Reru132/SamplePanel/pull/2) `12fab0b`、[#3](https://github.com/Reru132/SamplePanel/pull/3) `56d6bf3`、[#4](https://github.com/Reru132/SamplePanel/pull/4) `bfad494`、[#5](https://github.com/Reru132/SamplePanel/pull/5) `dd6c3f7`。以下は公開前に行ったローカル比較の記録。統合実装をリリースに採用し、元の PR ブランチはマージしない。
 
 ## #2・#3：音色と演奏表現は一本化し、時刻管理を維持
 
