@@ -252,7 +252,6 @@ internal enum DirectoryScanner {
         let steadyBatchCount = max(batchSize, steadyBatchSize ?? batchSize)
         var currentBatchCount = batchSize
         var batchStartedAt = DispatchTime.now().uptimeNanoseconds
-        var filesSinceTimeCheck = 0
         if batchSize > 0 { batch.reserveCapacity(steadyBatchCount) }
         var fileCount = 0
 
@@ -305,10 +304,8 @@ internal enum DirectoryScanner {
                         if collectEntries { entries.append(entry) }
                         if let pipe {
                             batch.append(entry)
-                            filesSinceTimeCheck += 1
                             var shouldFlush = batch.count >= currentBatchCount
-                            if !shouldFlush && filesSinceTimeCheck >= 64 {
-                                filesSinceTimeCheck = 0
+                            if !shouldFlush {
                                 shouldFlush = DispatchTime.now().uptimeNanoseconds - batchStartedAt >= 200_000_000
                             }
                             if shouldFlush {
@@ -317,7 +314,6 @@ internal enum DirectoryScanner {
                                 try pipe.enqueue(ready)
                                 currentBatchCount = steadyBatchCount
                                 batchStartedAt = DispatchTime.now().uptimeNanoseconds
-                                filesSinceTimeCheck = 0
                             }
                         }
                         progress?(fileCount)
