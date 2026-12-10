@@ -463,7 +463,20 @@ public actor SQLiteSearchIndex {
             try execSQL(sql, db: db)
         }
 
-        guard existingVersion != currentSchemaVersion else { return }
+        if existingVersion == currentSchemaVersion {
+            // Queue indexes are nonsemantic access structures, so current-schema databases only
+            // need this index-only transition; user and derived rows are not rebuilt.
+            let obsoleteIndexCount = queryInt64("""
+                SELECT COUNT(*) FROM sqlite_master
+                WHERE type = 'index' AND name IN ('idx_files_meta_pending', 'idx_files_audio_pending');
+                """, db: db) ?? 0
+            guard obsoleteIndexCount > 0 else { return }
+            try withTransaction(db: db) {
+                try execSQL("DROP INDEX IF EXISTS idx_files_meta_pending;", db: db)
+                try execSQL("DROP INDEX IF EXISTS idx_files_audio_pending;", db: db)
+            }
+            return
+        }
 
         // Do not migrate old search rows or delete the database file: file_usage is irreplaceable.
         // Recreate only the named derived tables. SQLite also removes their attached triggers/indexes.
@@ -581,8 +594,6 @@ public actor SQLiteSearchIndex {
             """,
             "CREATE INDEX IF NOT EXISTS idx_usage_last_used ON file_usage(last_used_at DESC);",
             "CREATE INDEX idx_files_progress ON files(library_id, category, mus_state, feat_state, meta_ok);",
-            "CREATE INDEX idx_files_meta_pending ON files(library_id, id) WHERE category IN ('audio', 'midi', 'impulseResponse') AND meta_ok = 0;",
-            "CREATE INDEX idx_files_audio_pending ON files(library_id, id) WHERE category IN ('audio', 'impulseResponse') AND (feat_state = 0 OR (category = 'audio' AND meta_ok = 1 AND mus_state = 0));",
             "CREATE INDEX idx_meta_bpm ON file_metadata(bpm) WHERE bpm IS NOT NULL;",
             "CREATE INDEX idx_meta_key ON file_metadata(key_tonic, key_mode) WHERE key_tonic IS NOT NULL AND key_mode IS NOT NULL;",
             "CREATE INDEX idx_meta_root_note ON file_metadata(root_note_pc) WHERE root_note_pc IS NOT NULL;",
@@ -1371,7 +1382,7 @@ public actor SQLiteSearchIndex {
         )
     }
 
-    // MARK: - Pending Background Work Queries (Backed by Partial Queue Indexes)
+    // MARK: - Pending Background Work Queries (Ordered by Stable File Identity)
 
     private static let fileMetadataJoin = """
     LEFT JOIN file_metadata m ON m.path = f.path AND m.file_size = f.file_size

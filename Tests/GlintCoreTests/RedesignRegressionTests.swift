@@ -25,6 +25,26 @@ struct RedesignRegressionTests {
         }
     }
 
+
+    private func indexNames(_ url: URL) throws -> Set<String> {
+        var handle: OpaquePointer?
+        guard sqlite3_open(url.path, &handle) == SQLITE_OK, let handle else {
+            if let handle { sqlite3_close(handle) }
+            throw SearchIndexError.openFailed(url.path)
+        }
+        defer { sqlite3_close(handle) }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, "SELECT name FROM sqlite_master WHERE type = 'index';", -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw SearchIndexError.prepareFailed(String(cString: sqlite3_errmsg(handle)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        var names: Set<String> = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let text = sqlite3_column_text(stmt, 0) { names.insert(String(cString: text)) }
+        }
+        return names
+    }
+
     // MARK: - 1. LRUCache Zero-Leak & Trim Tests
 
     private final class WeakBox: @unchecked Sendable {
@@ -205,6 +225,36 @@ struct RedesignRegressionTests {
             #expect(await index.metadata(forPath: entry.path) == nil)
             #expect(await index.usageStats(forPath: entry.path) == prior)
         }
+    }
+
+    @Test("Obsolete partial queue indexes are dropped without rebuilding rows or usage history")
+    func queueIndexOnlyMigrationPreservesRows() async throws {
+        let dir = try tempDir("glint-queue-index-migration")
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("index.sqlite")
+        let libraryID = UUID()
+        let entry = FileEntry(path: "/Fixture/queue-index.wav", libraryID: libraryID, fileSize: 64, modificationTime: 10)
+        let original = try SQLiteSearchIndex(databaseURL: url)
+        try await original.syncLibrary(libraryID: libraryID, entries: [entry])
+        try await original.upsertMetadata([FileMetadataRecord(path: entry.path, fileSize: 64, mtime: 10, duration: 2)])
+        try await original.recordDropUsage(entries: [entry], at: 20)
+
+        try execSQL(url, """
+            CREATE INDEX idx_files_meta_pending ON files(library_id, id) WHERE category IN ('audio', 'midi', 'impulseResponse') AND meta_ok = 0;
+            CREATE INDEX idx_files_audio_pending ON files(library_id, id) WHERE category IN ('audio', 'impulseResponse') AND (feat_state = 0 OR (category = 'audio' AND meta_ok = 1 AND mus_state = 0));
+            """)
+        #expect(try indexNames(url).contains("idx_files_meta_pending"))
+
+        let migrated = try SQLiteSearchIndex(databaseURL: url)
+        let names = try indexNames(url)
+        #expect(names.contains("idx_files_progress"))
+        #expect(!names.contains("idx_files_meta_pending"))
+        #expect(!names.contains("idx_files_audio_pending"))
+        #expect(await migrated.schemaVersion() == SQLiteSearchIndex.currentSchemaVersion)
+        #expect(await migrated.fileCount(libraryID: libraryID) == 1)
+        #expect(await migrated.metadata(forPath: entry.path)?.duration == 2)
+        #expect(await migrated.usageStats(forPath: entry.path)?.useCount == 1)
+        #expect(try await migrated.search(query: SearchQuery("queue-index"), activeLibraryIDs: [libraryID]).map(\.path) == [entry.path])
     }
 
     @Test("An unknown newer cache schema is rejected without rewriting the stored rows")
