@@ -1061,19 +1061,15 @@ public actor SQLiteSearchIndex {
         let id: Int64
     }
 
-    /// Zero-allocation C-pointer scoring + `TopKHeap` + zero-copy `CFString` natural tie-breaking.
+    /// Scores every SQL candidate through the same `SearchQuery.rankScore` implementation used by
+    /// unregistered-folder searches, retaining only the best `limit` rows.
     private static func rankedSearchIDs(
         db: OpaquePointer, sql: String, bind: (inout SQLBinder) -> Void,
         query: SearchQuery, usageBoostByID: [Int64: Double], limit: Int
     ) throws -> [Int64] {
-        let scorer = SearchQuery.CompiledScorer(query: query)
         let comparator = NaturalSortComparator()
-        let hasUsage = !usageBoostByID.isEmpty
-        let hasBPM = scorer.hasBPMFilters
-        let hasKey = scorer.hasKeyFilters
         var heap = TopKHeap<RankedCandidate>(limit: limit)
 
-        @inline(__always)
         func precedes(_ a: RankedCandidate, _ b: RankedCandidate) -> Bool {
             a.rank.precedes(b.rank, cfNameA: a.cfName, cfNameB: b.cfName, comparator: comparator)
         }
@@ -1086,87 +1082,24 @@ public actor SQLiteSearchIndex {
                 if rowIdx & 511 == 0 { try Task.checkCancellation() }
                 rowIdx += 1
 
-                let id = sqlite3_column_int64(row, 0)
-                let usageBoost = hasUsage ? (usageBoostByID[id] ?? 0.0) : 0.0
-                let bpm: Double? = (hasBPM && sqlite3_column_type(row, 3) != SQLITE_NULL) ? sqlite3_column_double(row, 3) : nil
-
-                let catBonus = sqlite3_column_text(row, 2).map { SearchQuery.CompiledScorer.categoryBonus(firstByte: $0.pointee) } ?? 0
-                let bpmSourceBonus = (hasBPM && bpm != nil)
-                    ? (sqlite3_column_text(row, 4).map { SearchQuery.CompiledScorer.bpmSourceBonus(firstByte: $0.pointee) } ?? 0) : 0
-                let keySourceBonus = hasKey
-                    ? (sqlite3_column_text(row, 5).map { SearchQuery.CompiledScorer.keySourceBonus(firstByte: $0.pointee) } ?? 0) : 0
-
-                let namePtr = sqlite3_column_text(row, 1)
-                let nameBytes = namePtr != nil ? Int(sqlite3_column_bytes(row, 1)) : 0
-                let score: Double
-                let nameCount: Int
-                var decodedName: String?
-
-                if let namePtr,
-                   let fast = scorer.scoreRawName(
-                       ptr: namePtr, length: nameBytes,
-                       categoryBonus: catBonus, bpm: bpm,
-                       bpmSourceBonus: bpmSourceBonus, keySourceBonus: keySourceBonus,
-                       usageBoost: usageBoost
-                   ) {
-                    score = fast.score
-                    nameCount = fast.nameCount
-                } else {
-                    var r = SQLRow(stmt: row, col: 1)
-                    let name = r.requiredText()
-                    decodedName = name
-                    nameCount = name.count
-                    let cat = r.category()
-                    r.skip(1) // bpm
-                    let bSrc = hasBPM ? r.metadataSource() : nil
-                    let kSrc = hasKey ? r.metadataSource() : nil
-                    score = query.rankScore(name: name, category: cat, bpm: bpm, bpmSource: bSrc, keySource: kSrc, usageBoost: usageBoost)
-                }
-
-                let bucket = SearchQuery.Rank.bucket(for: score)
-                if heap.isFull, let worst = heap.worst(precedes: precedes) {
-                    if bucket < worst.rank.bucket { return }
-                    if bucket == worst.rank.bucket && nameCount > worst.rank.nameCount { return }
-
-                    if bucket == worst.rank.bucket && nameCount == worst.rank.nameCount {
-                        // Zero-copy UTF-8 natural compare before allocating any Swift String for rejected rows.
-                        let order: CFComparisonResult
-                        if let name = decodedName {
-                            order = name == worst.rank.name ? .compareEqualTo : comparator.compare(name as CFString, worst.cfName)
-                        } else if let namePtr {
-                            order = comparator.compareUTF8(namePtr, length: nameBytes, to: worst.cfName)
-                        } else {
-                            order = comparator.compare("" as CFString, worst.cfName)
-                        }
-                        if order == .compareGreaterThan { return }
-                        if order == .compareEqualTo {
-                            guard let pPtr = sqlite3_column_text(row, 6) else { return }
-                            let pLen = Int(sqlite3_column_bytes(row, 6))
-                            var wPath = worst.rank.path
-                            let betterPath: Bool = wPath.withUTF8 { wBuf in
-                                let minLen = min(pLen, wBuf.count)
-                                let cmp = minLen > 0 ? memcmp(pPtr, wBuf.baseAddress!, minLen) : 0
-                                return cmp != 0 ? cmp < 0 : pLen < wBuf.count
-                            }
-                            guard betterPath else { return }
-                        }
-                    }
-
-                    let name = decodedName ?? (namePtr.map { String(cString: $0) } ?? "")
-                    let path = sqlite3_column_text(row, 6).map { String(cString: $0) } ?? ""
-                    let cand = RankedCandidate(
-                        rank: SearchQuery.Rank(bucket: bucket, nameCount: nameCount, name: name, path: path),
-                        cfName: name as CFString, id: id
-                    )
-                    heap.replaceWorst(with: cand, precedes: precedes)
-                } else {
-                    let name = decodedName ?? (namePtr.map { String(cString: $0) } ?? "")
-                    let path = sqlite3_column_text(row, 6).map { String(cString: $0) } ?? ""
-                    heap.appendUnchecked(RankedCandidate(
-                        rank: SearchQuery.Rank(bucket: bucket, nameCount: nameCount, name: name, path: path),
-                        cfName: name as CFString, id: id
-                    ))
-                }
+                var r = SQLRow(stmt: row)
+                let id = r.int64()
+                let name = r.requiredText()
+                let category = r.category()
+                let bpm = r.optDouble()
+                let bpmSource = r.metadataSource()
+                let keySource = r.metadataSource()
+                let path = r.requiredText()
+                let score = query.rankScore(
+                    name: name, category: category, bpm: bpm,
+                    bpmSource: bpmSource, keySource: keySource,
+                    usageBoost: usageBoostByID[id] ?? 0
+                )
+                heap.insert(RankedCandidate(
+                    rank: SearchQuery.Rank(score: score, name: name, path: path),
+                    cfName: name as CFString,
+                    id: id
+                ), precedes: precedes)
             }
         }
 
