@@ -484,7 +484,7 @@ private final class CoWBox<Value> {
 @dynamicMemberLookup
 public struct FileMetadataRecord: Hashable, @unchecked Sendable {
     /// Identity of the `-1 dBFS` peak-normalized `AudioFeaturePrint`; vectors cannot mix across models.
-    public static let currentEmbeddingModelVersion: Int = 2
+    public static let currentEmbeddingModelVersion: Int = 3
 
     public struct Payload: Hashable, Sendable {
         public var path: String

@@ -47,14 +47,14 @@ public struct ExtractedAudioEmbedding: Sendable {
 /// and `Accelerate` (`vDSP`) energy-weighted pooling + L2 normalization + Float16 compaction.
 ///
 /// Empirical tuning (macOS 27.2.1, Apple Silicon):
-/// - `windowDuration = 0.5s`, `overlapFactor = 0.5`: prevents short one-shots (0.08–0.5s kicks/snares/hats)
-///   from being dominated by zero-padding silence while retaining rich temporal context on loops/pads.
+/// - `windowDuration = 0.5s` with non-overlapping windows: short one-shots still emit a clean padded
+///   window, while loops/pads avoid pooling twice the number of nearly redundant overlapping windows.
 /// - Files shorter than `0.55s` are trailing zero-padded so `AudioFeaturePrint` emits 1 clean window.
 /// - Files longer than `20s` sample up to 3 representative 6s excerpts (start/middle/late) for bounded latency.
 /// - Float16 quantization reduces SQLite/RAM footprint by 50% (1,024 B/file) with <0.0001 cosine error.
 public enum AudioFeatureExtractor {
     public static let windowDuration: TimeInterval = 0.5
-    public static let overlapFactor: Double = 0.5
+    public static let overlapFactor: Double = 0.0
     public static let minPaddedDuration: TimeInterval = 0.55
     public static let fullAnalysisMaxDuration: TimeInterval = 20.0
     public static let longExcerptDuration: TimeInterval = 6.0
