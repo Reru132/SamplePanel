@@ -721,6 +721,13 @@ public struct FileMetadataRecord: Hashable, @unchecked Sendable {
     public var channelLabel: String? { box.value.channels.flatMap(AudioMetadata.formatChannels) }
     public var sampleRateLabel: String? { box.value.sampleRate.flatMap(AudioMetadata.formatSampleRate) }
 
+    /// Whether extraction produced enough technical evidence that this is not merely an override shell.
+    public var hasTechnicalMetadata: Bool {
+        box.value.duration != nil || box.value.sampleRate != nil || box.value.bitDepth != nil || box.value.channels != nil
+            || box.value.formatLabel != nil || box.value.bitRate != nil || box.value.noteCount != nil
+            || box.value.trackCount != nil || box.value.timeSignature != nil
+    }
+
     /// Automatic-cache view of an effective record. User corrections are overlays, never
     /// reproducible extraction or DSP evidence, so analysis must not write them back as `.analyzed` rows.
     internal func removingUserMetadataOverrides() -> FileMetadataRecord {

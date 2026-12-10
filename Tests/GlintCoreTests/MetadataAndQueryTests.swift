@@ -274,6 +274,36 @@ struct MetadataAndQueryTests {
         #expect(await index.userMetadataOverride(forPath: entry.path) == nil)
     }
 
+    @Test("Saving a correction from effective metadata does not erase embedded automatic evidence")
+    func correctionSaveDoesNotEraseEmbeddedAutomaticEvidence() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libID = UUID()
+        let entry = FileEntry(path: "/Lib/Loops/Embedded Loop.wav", displayParentPath: "Lib/Loops", libraryID: libID, libraryName: "Lib", fileSize: 200_000, modificationTime: 100)
+        try await index.syncLibrary(libraryID: libID, entries: [entry])
+        try await index.upsertMetadata([
+            FileMetadataRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                               duration: 4, bpm: 120, bpmSource: .embedded,
+                               musicalKey: MusicalKey(parsing: "Am"), keySource: .embedded,
+                               musicalAnalysisStatus: .done)
+        ])
+
+        let first = try await index.setUserMetadataOverride(
+            UserMetadataOverride(key: .set(MusicalKey(parsing: "Cm")!)),
+            for: entry
+        )
+        #expect(first?.keySource == .user)
+        _ = try await index.setUserMetadataOverride(
+            UserMetadataOverride(key: .set(MusicalKey(parsing: "Cm")!), rootNote: .set(RootNote(midiNote: 48)!)),
+            for: entry,
+            baseMetadata: first
+        )
+
+        let raw = await index.rawMetadata(forPath: entry.path)
+        #expect(raw?.musicalKey == MusicalKey(parsing: "Am"))
+        #expect(raw?.keySource == .embedded)
+        #expect(raw?.bpm == 120 && raw?.bpmSource == .embedded)
+    }
+
     @Test("Cleared user metadata is an explicit unknown for search and does not resurrect until reset")
     func clearedUserMetadataOverrideIsExplicitUnknown() async throws {
         let index = try SQLiteSearchIndex(inMemory: true)
@@ -342,6 +372,13 @@ struct MetadataAndQueryTests {
                 for: entry
             )
             Issue.record("inconsistent root correction was accepted")
+        } catch { #expect(error is SearchIndexError) }
+        do {
+            _ = try await index.setUserMetadataOverride(
+                UserMetadataOverride(rootNote: .set(RootNote(pitchClass: 0, octave: 9))),
+                for: entry
+            )
+            Issue.record("out-of-range root octave correction was accepted")
         } catch { #expect(error is SearchIndexError) }
         #expect(try await index.metadata(forPath: entry.path) == nil)
     }
@@ -435,6 +472,67 @@ struct MetadataAndQueryTests {
         let map = await index.metadataByPaths([entry.path])
         #expect(map[entry.path]?.rootNote?.displayName == "D1")
         #expect(map[entry.path]?.duration == 1.2)
+    }
+
+    @Test("Analysis cache reset preserves unregistered override support metadata only")
+    func analysisCacheResetPreservesUnregisteredOverrideSupportMetadata() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libID = UUID()
+        let registered = FileEntry(path: "/Lib/Loops/Registered Loop.wav", displayParentPath: "Lib/Loops", libraryID: libID, libraryName: "Lib", fileSize: 2000, modificationTime: 100)
+        let unregistered = FileEntry(path: "/Downloads/Unregistered Loop.wav", fileSize: 1234, modificationTime: 200)
+        try await index.syncLibrary(libraryID: libID, entries: [registered])
+
+        for entry in [registered, unregistered] {
+            let base = FileMetadataRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                                          duration: 1.2, formatLabel: "WAV", musicalAnalysisStatus: .pending)
+            _ = try await index.setUserMetadataOverride(
+                UserMetadataOverride(rootNote: .set(RootNote(midiNote: 48)!)),
+                for: entry,
+                baseMetadata: base
+            )
+        }
+        #expect(await index.metadata(forPath: registered.path)?.duration == 1.2)
+        #expect(await index.metadata(forPath: unregistered.path)?.duration == 1.2)
+
+        try await index.resetAnalysisCaches()
+
+        // Registered rows are derived cache and are rebuilt by ordinary indexing.
+        #expect(await index.rawMetadata(forPath: registered.path) == nil)
+        #expect(await index.metadata(forPath: registered.path)?.duration == nil)
+        // Unregistered rows cannot be recreated from the files table, so the support base remains with the user override.
+        let preserved = await index.metadata(forPath: unregistered.path)
+        #expect(preserved?.duration == 1.2)
+        #expect(preserved?.rootNote == RootNote(midiNote: 48))
+        #expect(preserved?.rootNoteSource == .user)
+    }
+
+    @Test("Directory hydration repairs an override-only cache shell without dropping the correction")
+    func directoryHydrationRepairsOverrideOnlyCacheShell() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glint_override_hydration_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let wavData = buildWAVWithStudioChunks(
+            sampleRate: 44100, channels: 2, bitDepth: 16, sampleFrames: 44100,
+            acidBPM: 126, acidIsOneShot: false, smplUnityNote: 45,
+            infoGenre: "House", infoTitle: "Repairable Loop"
+        )
+        try wavData.write(to: dir.appendingPathComponent("repairable_loop.wav"))
+
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let settings = SettingsStore(storageURL: dir.appendingPathComponent("settings.json"))
+        let manager = LibraryManager(settingsStore: settings, searchIndex: index)
+        let scanned = manager.listDirectory(at: dir.path)
+        let entry = try #require(scanned.files.first { $0.name == "repairable_loop.wav" })
+
+        // No base row exists yet, so the override is only a shell until directory hydration repairs it.
+        _ = try await index.setUserMetadataOverride(UserMetadataOverride(bpm: .set(128)), for: entry)
+        #expect(await index.rawMetadata(forPath: entry.path) == nil)
+
+        let listing = await manager.listDirectoryWithMetadata(at: dir.path)
+        let repaired = try #require(listing.files.first { $0.path == entry.path }?.metadata)
+        #expect(repaired.bpm == 128 && repaired.bpmSource == .user)
+        #expect(repaired.duration != nil && repaired.formatLabel == "WAV")
+        #expect(await index.rawMetadata(forPath: entry.path)?.duration != nil)
     }
 
     // MARK: - Embedded Metadata Extraction (WAV acid/smpl/LIST/ID3, FLAC Vorbis, MIDI 0x59)

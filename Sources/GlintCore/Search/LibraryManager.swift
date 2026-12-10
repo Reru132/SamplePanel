@@ -478,6 +478,29 @@ public final class LibraryManager: @unchecked Sendable {
                                                   owningLibrary: nil, displayParentPath: "").isEmpty
     }
 
+    /// Returns effective metadata for directory entries, repairing rare override-only cache shells
+    /// by re-extracting the reproducible base instead of dropping either automatic metadata or user corrections.
+    private func effectiveMetadataForDirectoryEntry(
+        _ entry: FileEntry,
+        cached: FileMetadataRecord?,
+        extractWhenUncached: Bool
+    ) async -> FileMetadataRecord? {
+        let hasUserOverride = cached.map {
+            $0.bpmSource == .user || $0.keySource == .user || $0.rootNoteSource == .user
+        } ?? false
+        if let cached, cached.matchesFile(entry), cached.hasTechnicalMetadata {
+            return cached
+        }
+        let override = hasUserOverride ? await searchIndex.userMetadataOverride(forPath: entry.path) : nil
+        guard override != nil || extractWhenUncached else { return nil }
+        let extracted = MetadataExtractor.extractFastMetadata(for: entry)
+        guard let override else { return extracted }
+        if let repaired = try? await searchIndex.setUserMetadataOverride(override, for: entry, baseMetadata: extracted) {
+            return repaired
+        }
+        return override.applying(to: extracted)
+    }
+
     /// Lists a directory and enriches file entries with cached metadata from SQLite without altering normal folder order.
     @concurrent
     public func listDirectoryWithMetadata(at folderPath: String) async -> DirectoryListing {
@@ -486,10 +509,22 @@ public final class LibraryManager: @unchecked Sendable {
         let paths = listing.files.map(\.path)
         let metaMap = await searchIndex.metadataByPaths(paths)
         guard !metaMap.isEmpty else { return listing }
-        let enriched = listing.files.map { entry -> FileEntry in
+        var enriched: [FileEntry] = []
+        enriched.reserveCapacity(listing.files.count)
+        for entry in listing.files {
             var copy = entry
-            copy.metadata = metaMap[entry.path].flatMap { $0.matchesFile(entry) ? $0 : nil }
-            return copy
+            if let cached = metaMap[entry.path] {
+                if cached.matchesFile(entry), cached.hasTechnicalMetadata {
+                    copy.metadata = cached
+                } else {
+                    copy.metadata = await effectiveMetadataForDirectoryEntry(
+                        entry,
+                        cached: cached,
+                        extractWhenUncached: false
+                    )
+                }
+            }
+            enriched.append(copy)
         }
         return DirectoryListing(
             folderPath: listing.folderPath,
@@ -648,10 +683,15 @@ public final class LibraryManager: @unchecked Sendable {
                 if Task.isCancelled { return [] }
                 var enriched = item
                 enriched.usageStats = usageMap[item.path]
-                if let cached = cachedMeta[item.path], cached.matchesFile(item) {
+                let cached = cachedMeta[item.path]
+                if let cached, cached.matchesFile(item), cached.hasTechnicalMetadata {
                     enriched.metadata = cached
-                } else if query.requiresFileMetadata {
-                    enriched.metadata = MetadataExtractor.extractFastMetadata(for: item)
+                } else if cached != nil || query.requiresFileMetadata {
+                    enriched.metadata = await effectiveMetadataForDirectoryEntry(
+                        item,
+                        cached: cached,
+                        extractWhenUncached: query.requiresFileMetadata
+                    )
                 }
                 guard query.matches(entry: enriched) else { continue }
                 let score = query.combinedRankScore(entry: enriched, usage: enriched.usageStats, now: now)

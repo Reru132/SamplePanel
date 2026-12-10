@@ -1581,6 +1581,9 @@ public actor SQLiteSearchIndex {
                 }
             }
             if case .set(let root) = override.rootNote {
+                if let octave = root.octave, !(-1...8).contains(octave) {
+                    throw SearchIndexError.invalidInput("user root-note octave must be in [-1, 8]")
+                }
                 if let midi = root.midiNote {
                     guard (0...127).contains(midi) else {
                         throw SearchIndexError.invalidInput("user root-note MIDI value must be in [0, 127]")
@@ -1642,7 +1645,11 @@ public actor SQLiteSearchIndex {
                 base.path = std
                 base.fileSize = entry.fileSize
                 base.mtime = entry.modificationTime
-                let needsBase = existing == nil || !AnalysisAuthority.signaturesMatch(
+                let existingIsSparse = existing.map {
+                    $0.duration == nil && $0.sampleRate == nil && $0.formatLabel == nil
+                        && $0.noteCount == nil && $0.trackCount == nil
+                } ?? false
+                let needsBase = existing == nil || existingIsSparse || !AnalysisAuthority.signaturesMatch(
                     existing?.fileSize ?? -1, existing?.mtime ?? -1, entry.fileSize, entry.modificationTime
                 )
                 if needsBase {
@@ -2170,7 +2177,17 @@ public actor SQLiteSearchIndex {
     public func resetAnalysisCaches() throws {
         guard let db else { return }
         try Self.withTransaction(db: db) {
-            try Self.execSQL("DELETE FROM file_metadata;", db: db)
+            // Metadata rows for corrected unregistered files are the base needed to reapply user data;
+            // unlike registered rows, background indexing cannot recreate them after a cache reset.
+            try Self.execSQL("""
+            DELETE FROM file_metadata
+            WHERE path NOT IN (
+                SELECT o.path
+                FROM file_metadata_overrides o
+                LEFT JOIN files f ON f.path = o.path
+                WHERE f.path IS NULL
+            );
+            """, db: db)
             try Self.execSQL("DELETE FROM audio_embeddings;", db: db)
             try Self.execSQL("UPDATE files SET meta_ok = 0, feat_state = 0, mus_state = 0;", db: db)
         }

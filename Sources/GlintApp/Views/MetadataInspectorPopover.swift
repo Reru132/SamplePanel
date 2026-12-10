@@ -108,7 +108,7 @@ public final class MetadataInspectorViewController: NSViewController, NSTextFiel
         self.usage = usage
         self.embeddingStatus = embeddingStatus
         self.isAnalyzingNow = analyzing
-        if isViewLoaded { rebuildContent() }
+        if isViewLoaded, !isEditingCorrections { rebuildContent() }
     }
 
     public func markCorrectionSaveStarted() {

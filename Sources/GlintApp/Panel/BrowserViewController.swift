@@ -665,13 +665,46 @@ public final class BrowserViewController: NSViewController, NSTextFieldDelegate,
         }
     }
 
+    private func fileEntryWithCurrentSignature(_ base: FileEntry) -> FileEntry {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: base.path) else { return base }
+        let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? base.fileSize
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? base.modificationTime
+        guard fileSize != base.fileSize || abs(mtime - base.modificationTime) >= 0.001 else { return base }
+        return FileEntry(
+            path: base.path,
+            name: base.name,
+            parentPath: base.parentPath,
+            displayParentPath: base.displayParentPath,
+            libraryID: base.libraryID,
+            libraryName: base.libraryName,
+            category: base.category,
+            fileSize: fileSize,
+            modificationTime: mtime,
+            isDirectory: base.isDirectory,
+            metadata: base.metadata,
+            usageStats: base.usageStats,
+            similarityTier: base.similarityTier
+        )
+    }
+
     private func hydrateMetadata(forPath path: String, entry: FileEntry? = nil, priority: TaskPriority) async -> FileMetadataRecord? {
-        if let cached = await libraryManager.searchIndex.metadata(forPath: path) { return cached }
+        var shouldRepairOverride = false
+        if let cached = await libraryManager.searchIndex.metadata(forPath: path) {
+            let isStale = entry.map { !cached.matchesFile($0) } ?? false
+            guard !cached.hasTechnicalMetadata || isStale, FileManager.default.fileExists(atPath: path) else { return cached }
+            shouldRepairOverride = !cached.hasTechnicalMetadata
+                || cached.bpmSource == .user || cached.keySource == .user || cached.rootNoteSource == .user
+        }
         guard FileManager.default.fileExists(atPath: path) else { return nil }
-        let target = entry ?? FileEntry(path: path)
-        return await Task.detached(priority: priority) {
+        let target = fileEntryWithCurrentSignature(entry ?? FileEntry(path: path))
+        let fast = await Task.detached(priority: priority) {
             MetadataExtractor.extractFastMetadata(for: target)
         }.value
+        guard shouldRepairOverride, let override = await libraryManager.searchIndex.userMetadataOverride(forPath: path) else { return fast }
+        if let repaired = try? await libraryManager.searchIndex.setUserMetadataOverride(override, for: target, baseMetadata: fast) {
+            return repaired
+        }
+        return override.applying(to: fast)
     }
 
     private func observe(_ name: Notification.Name, object: Any? = nil, _ body: @escaping @MainActor (BrowserViewController) -> Void) {
@@ -917,11 +950,21 @@ public final class BrowserViewController: NSViewController, NSTextFieldDelegate,
             vc?.markCorrectionSaveStarted()
             Task { @MainActor [weak self, weak vc] in
                 guard let self else { return }
+                let target = self.fileEntryWithCurrentSignature(target)
                 do {
+                    // Unregistered files may be corrected before fast metadata hydration finishes.
+                    // Persist a reproducible base row first; otherwise the override-only fallback would
+                    // suppress future fast extraction and lose the technical metadata forever.
+                    var automaticBase = baseMetadata ?? target.metadata
+                    if automaticBase == nil, FileManager.default.fileExists(atPath: target.path) {
+                        automaticBase = await Task.detached(priority: .userInitiated) {
+                            MetadataExtractor.extractFastMetadata(for: target)
+                        }.value
+                    }
                     let updated = try await self.libraryManager.searchIndex.setUserMetadataOverride(
                         override,
                         for: target,
-                        baseMetadata: baseMetadata ?? target.metadata
+                        baseMetadata: automaticBase
                     )
                     vc?.applySavedMetadata(updated)
                     if let updated {
