@@ -463,6 +463,8 @@ public actor SQLiteSearchIndex {
             try execSQL(sql, db: db)
         }
 
+        // This index is optional derived state. Drop it without rebuilding irreplaceable usage history.
+        try execSQL("DROP INDEX IF EXISTS idx_files_progress;", db: db)
         guard existingVersion != currentSchemaVersion else { return }
 
         // Do not migrate old search rows or delete the database file: file_usage is irreplaceable.
@@ -580,7 +582,6 @@ public actor SQLiteSearchIndex {
             );
             """,
             "CREATE INDEX IF NOT EXISTS idx_usage_last_used ON file_usage(last_used_at DESC);",
-            "CREATE INDEX idx_files_progress ON files(library_id, category, mus_state, feat_state, meta_ok);",
             "CREATE INDEX idx_files_meta_pending ON files(library_id, id) WHERE category IN ('audio', 'midi', 'impulseResponse') AND meta_ok = 0;",
             "CREATE INDEX idx_files_audio_pending ON files(library_id, id) WHERE category IN ('audio', 'impulseResponse') AND (feat_state = 0 OR (category = 'audio' AND meta_ok = 1 AND mus_state = 0));",
             "CREATE INDEX idx_meta_bpm ON file_metadata(bpm) WHERE bpm IS NOT NULL;",
