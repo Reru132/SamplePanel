@@ -468,7 +468,7 @@ public final class MetadataInspectorViewController: NSViewController, NSTextFiel
         addCorrectionRow(label: "Key", popup: keyModePopup, field: keyCorrectionField)
         addCorrectionRow(label: "Root", popup: rootModePopup, field: rootCorrectionField)
 
-        let hint = NSTextField(wrappingLabelWithString: "Auto keeps embedded, filename, MIDI, or analyzed metadata. Unknown suppresses an incorrect value until the field is returned to Auto.")
+        let hint = NSTextField(wrappingLabelWithString: "Auto keeps automatic metadata. Unknown suppresses an incorrect value until the field is returned to Auto.")
         hint.font = .systemFont(ofSize: 9.5)
         hint.textColor = .tertiaryLabelColor
         hint.maximumNumberOfLines = 2
