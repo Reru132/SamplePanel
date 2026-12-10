@@ -129,7 +129,8 @@ public actor SimilaritySearchEngine {
                   let warm = cachedSnapshot, cachedGeneration == generation,
                   warm.scope.folder == nil, warm.scope.libraryIDs == activeLibraryIDs, warm.scope.dimensions == scope.dimensions {
             let sub = try await searchIndex.audioFileIDs(activeLibraryIDs: activeLibraryIDs, folderPrefix: folder)
-            snapshot = warm; allowedIDs = sub.ids; analyzedCount = sub.ids.count; totalAudio = sub.totalAudio
+            let readyIDs = sub.ids.intersection(warm.fileIDs)
+            snapshot = warm; allowedIDs = readyIDs; analyzedCount = readyIDs.count; totalAudio = sub.totalAudio
         } else {
             cachedSnapshot = nil; cachedGeneration = nil
             let loaded = try await searchIndex.loadCompactSimilaritySnapshot(scope: scope)

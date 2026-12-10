@@ -234,14 +234,6 @@ public enum AnalysisStatus: String, Hashable, Sendable {
     }
 }
 
-/// Materialized analysis state codes stored on `files.(meta_ok, feat_state, mus_state)`.
-/// Numeric encoding: 0 = pending, 1 = done, 2 = failed, 3 = notApplicable.
-internal struct AnalysisFlags: Equatable, Sendable {
-    let metaOK: Int32
-    let featState: Int32
-    let musState: Int32
-}
-
 /// Lightweight summary of an `audio_embeddings` row for pure Swift flag/merge checks.
 internal struct ExistingEmbeddingMeta: Sendable {
     let fileSize: Int64
@@ -266,9 +258,8 @@ internal struct ExistingEmbeddingMeta: Sendable {
     }
 }
 
-/// Single source of truth for BPM / Key / RootNote authority, eligibility, multi-source merging,
-/// and materialized index flags — shared across `MetadataExtractor`, `MusicalAnalyzer`,
-/// `BackgroundAnalysisCoordinator`, and `SQLiteSearchIndex`.
+/// Single source of truth for BPM / Key / RootNote authority, eligibility, and multi-source merging —
+/// shared across `MetadataExtractor`, `MusicalAnalyzer`, `BackgroundAnalysisCoordinator`, and `SQLiteSearchIndex`.
 internal enum AnalysisAuthority {
     static let authoritativeFilenameBPMConfidence: Double = 0.80
     static let authoritativeFilenameKeyConfidence: Double = 0.90
@@ -319,34 +310,6 @@ internal enum AnalysisAuthority {
             return needsShortRoot ? .pending : .notApplicable
         }
         return hasAuthoritativeBPM(record) && hasAuthoritativeKey(record) ? .done : .pending
-    }
-
-    /// Materialized queue state; a completed pass may legitimately have no confident estimate.
-    private static func queueState(_ status: AnalysisStatus) -> Int32 {
-        switch status {
-        case .pending: 0
-        case .done: 1
-        case .failed: 2
-        case .notApplicable: 3
-        }
-    }
-
-    /// Computes materialized index flags `(meta_ok, feat_state, mus_state)` for the current cache epoch.
-    static func computeFlags(
-        category: MusicFileCategory,
-        fileSize: Int64,
-        mtime: TimeInterval,
-        metadataStatus: AnalysisStatus?,
-        embedding: ExistingEmbeddingMeta?
-    ) -> AnalysisFlags {
-        let freshEmb = embedding.flatMap { e in
-            signaturesMatch(e.fileSize, e.mtime, fileSize, mtime)
-                && e.modelVersion == FileMetadataRecord.currentEmbeddingModelVersion ? e : nil
-        }
-        let featState = category == .audio || category == .impulseResponse
-            ? queueState(freshEmb?.effectiveStatus ?? .pending) : 0
-        let musState = category == .audio ? queueState(metadataStatus ?? .pending) : 0
-        return AnalysisFlags(metaOK: metadataStatus == nil ? 0 : 1, featState: featState, musState: musState)
     }
 
     /// Merges incoming fast header/filename metadata with any existing DB row, preserving valid

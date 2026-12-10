@@ -176,7 +176,7 @@ struct OptimizationRegressionTests {
         for file in [seed, match, outside] {
             try await index.upsertEmbedding(path: file.path, fileSize: file.fileSize, mtime: file.modificationTime,
                                             modelVersion: FileMetadataRecord.currentEmbeddingModelVersion,
-                                            dimensions: 2, vectorFloat16Data: halfVector([1, 0]), status: .done)
+                                            dimensions: 512, vectorFloat16Data: halfVector([1, 0] + Array(repeating: 0, count: 510)), status: .done)
         }
         let before = try await engine.findSimilar(to: seed, activeLibraryIDs: [id], folderPrefix: "/Synthetic/Inside")
         #expect(before.totalAudioCandidateCount == 2 && before.analyzedCandidateCount == 2)

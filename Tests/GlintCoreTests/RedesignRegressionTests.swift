@@ -288,6 +288,57 @@ struct RedesignRegressionTests {
         #expect(upgraded?.musicalKey == MusicalKey(parsing: "C") && upgraded?.keySource == .analyzed)
     }
 
+    @Test("Derived queue state treats stale or malformed embeddings as pending without materialized flags")
+    func derivedQueueStateFreshness() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libID = UUID()
+        let names = ["valid.wav", "malformed.wav", "stale.wav", "failed.wav"]
+        let entries = names.enumerated().map { i, name in
+            FileEntry(path: "/Lib/\(name)", libraryID: libID, fileSize: Int64(1000 + i), modificationTime: TimeInterval(50 + i))
+        }
+        try await index.syncLibrary(libraryID: libID, entries: entries)
+        try await index.upsertMetadata(entries.enumerated().map { i, entry in
+            FileMetadataRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime, duration: 4,
+                               musicalAnalysisStatus: [.done, .failed, .notApplicable, .pending][i])
+        })
+
+        let dims = AudioFeatureExtractor.expectedDimensions
+        let validVector = Data(repeating: 0x3C, count: dims * MemoryLayout<Float16>.stride)
+        for (i, entry) in entries.enumerated() {
+            let record: EmbeddingWriteRecord
+            switch i {
+            case 0:
+                record = EmbeddingWriteRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                    modelVersion: FileMetadataRecord.currentEmbeddingModelVersion, dimensions: dims,
+                    vectorFloat16Data: validVector, status: .done)
+            case 1:
+                record = EmbeddingWriteRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                    modelVersion: FileMetadataRecord.currentEmbeddingModelVersion, dimensions: dims,
+                    vectorFloat16Data: Data(repeating: 0x3C, count: 100), status: .done)
+            case 2:
+                record = EmbeddingWriteRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime + 10,
+                    modelVersion: FileMetadataRecord.currentEmbeddingModelVersion, dimensions: dims,
+                    vectorFloat16Data: validVector, status: .done)
+            default:
+                record = EmbeddingWriteRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                    modelVersion: FileMetadataRecord.currentEmbeddingModelVersion, dimensions: 0,
+                    vectorFloat16Data: Data(), status: .failed)
+            }
+            try await index.upsertEmbeddings([record])
+        }
+
+        let summary = await index.analysisProgressSummary(activeLibraryIDs: [libID])
+        #expect(summary.embeddingsReadyCount == 1)
+        #expect(summary.embeddingsFailedCount == 1)
+        #expect(summary.embeddingsPendingCount == 2)
+        #expect(summary.musicalAnalyzedCount == 1)
+        #expect(summary.musicalFailedCount == 1)
+        #expect(summary.musicalNotApplicableCount == 1)
+        #expect(summary.musicalPendingCount == 1)
+        #expect(Set(await index.pendingEmbeddingEntries(activeLibraryIDs: [libID]).map(\.path)) == [entries[1].path, entries[2].path])
+        #expect(await index.pendingMusicalAnalysisEntries(activeLibraryIDs: [libID]).map(\.path) == [entries[3].path])
+    }
+
     // MARK: - 4. MIDIFileParser.parseMetadata Exact Equivalence
 
     private func makeSMF(ppqn: UInt16 = 480, tracks: [[UInt8]]) -> Data {

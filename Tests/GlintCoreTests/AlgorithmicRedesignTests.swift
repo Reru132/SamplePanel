@@ -231,8 +231,8 @@ struct AlgorithmicRedesignTests {
             musicalKey: MusicalKey(parsing: "Cm"), keySource: .embedded, keyConfidence: 1.0,
             musicalAnalysisStatus: .pending, updatedAt: 100.0
         )
-        let flags = AnalysisAuthority.computeFlags(category: .audio, fileSize: 1000, mtime: 50.0, metadataStatus: embedded.musicalAnalysisStatus, embedding: nil)
-        #expect(flags.metaOK == 1 && flags.featState == 0 && flags.musState == 0)
+        #expect(AnalysisAuthority.hasAuthoritativeBPM(embedded))
+        #expect(AnalysisAuthority.hasAuthoritativeKey(embedded))
 
         let staleCommit = MusicalAnalysisCommitRecord(
             path: "/lib/loop.wav", bpm: 130, bpmConfidence: 0.9,

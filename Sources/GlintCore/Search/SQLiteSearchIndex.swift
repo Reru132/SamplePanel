@@ -281,7 +281,7 @@ private struct SQLRow {
 public actor SQLiteSearchIndex {
     /// Bump when the persisted search projection, cache schema or analysis output changes.
     /// `file_usage` is user data and is not versioned with these derived tables.
-    public static let currentSchemaVersion: Int32 = 8
+    public static let currentSchemaVersion: Int32 = 9
 
     private var db: OpaquePointer?
     private let databasePath: String
@@ -484,10 +484,7 @@ public actor SQLiteSearchIndex {
                 search_text TEXT NOT NULL,
                 category TEXT NOT NULL,
                 file_size INTEGER NOT NULL,
-                mtime REAL NOT NULL,
-                meta_ok INTEGER NOT NULL DEFAULT 0,
-                feat_state INTEGER NOT NULL DEFAULT 0,
-                mus_state INTEGER NOT NULL DEFAULT 0
+                mtime REAL NOT NULL
             );
             """,
             """
@@ -580,9 +577,7 @@ public actor SQLiteSearchIndex {
             );
             """,
             "CREATE INDEX IF NOT EXISTS idx_usage_last_used ON file_usage(last_used_at DESC);",
-            "CREATE INDEX idx_files_progress ON files(library_id, category, mus_state, feat_state, meta_ok);",
-            "CREATE INDEX idx_files_meta_pending ON files(library_id, id) WHERE category IN ('audio', 'midi', 'impulseResponse') AND meta_ok = 0;",
-            "CREATE INDEX idx_files_audio_pending ON files(library_id, id) WHERE category IN ('audio', 'impulseResponse') AND (feat_state = 0 OR (category = 'audio' AND meta_ok = 1 AND mus_state = 0));",
+            "CREATE INDEX idx_files_library_category ON files(library_id, category, id);",
             "CREATE INDEX idx_meta_bpm ON file_metadata(bpm) WHERE bpm IS NOT NULL;",
             "CREATE INDEX idx_meta_key ON file_metadata(key_tonic, key_mode) WHERE key_tonic IS NOT NULL AND key_mode IS NOT NULL;",
             "CREATE INDEX idx_meta_root_note ON file_metadata(root_note_pc) WHERE root_note_pc IS NOT NULL;",
@@ -596,64 +591,36 @@ public actor SQLiteSearchIndex {
         }
     }
 
-    // MARK: - Materialized Analysis State Sync (Single Source of Truth in Swift `AnalysisAuthority`)
+    // MARK: - Derived Analysis State SQL
 
-    // Only queue status and file identity are needed here, not decoded tags or a waveform/feature blob.
-    private static let selectFlagsSQL = """
-        SELECT f.category, f.file_size, f.mtime, f.meta_ok, f.feat_state, f.mus_state,
-            m.musical_analysis_status,
-            e.file_size, e.mtime, e.model_version, e.dimensions, length(e.vector), e.status, e.updated_at
-        FROM files f
-        \(fileMetadataJoin)
-        LEFT JOIN audio_embeddings e ON e.path = f.path
-        WHERE f.path = ?;
-        """
+    // `files` is the queue of observed files; `file_metadata` and `audio_embeddings` are the only
+    // sources of analysis state. The expressions below intentionally derive queue eligibility at
+    // read time instead of maintaining a second materialized state machine on `files`.
+    private static let audioEmbeddingJoin = """
+    LEFT JOIN audio_embeddings e ON e.path = f.path AND e.file_size = f.file_size
+        AND abs(e.mtime - f.mtime) < 0.001 AND e.model_version = \(FileMetadataRecord.currentEmbeddingModelVersion)
+    """
 
-    private static let updateFlagsSQL = "UPDATE files SET meta_ok = ?, feat_state = ?, mus_state = ? WHERE path = ?;"
+    private static let embeddingStateSQL = """
+    CASE
+        WHEN e.path IS NULL THEN 0
+        WHEN e.status = 'done' THEN 1
+        WHEN e.status = 'failed' THEN 2
+        WHEN e.status = 'notApplicable' THEN 3
+        ELSE 0
+    END
+    """
 
-    private static func decodeAndComputeFlags(stmt: OpaquePointer) -> (cur: AnalysisFlags, next: AnalysisFlags) {
-        var r = SQLRow(stmt: stmt)
-        let category = r.category()
-        let fileSize = r.int64()
-        let mtime = r.double()
-        let cur = AnalysisFlags(metaOK: r.int32(), featState: r.int32(), musState: r.int32())
-        let hasMetadata = !r.isNull()
-        let status = r.analysisStatus()
-        let emb: ExistingEmbeddingMeta? = r.isNull() ? nil : ExistingEmbeddingMeta(
-            fileSize: r.int64(), mtime: r.double(), modelVersion: r.int(),
-            dimensions: r.int(), vectorByteLength: r.int(), status: r.analysisStatus(), updatedAt: r.double())
-        let next = AnalysisAuthority.computeFlags(category: category, fileSize: fileSize, mtime: mtime,
-                                                  metadataStatus: hasMetadata ? status : nil, embedding: emb)
-        return (cur, next)
-    }
-
-    private func refreshAnalysisFlags(paths: [String], db: OpaquePointer) throws {
-        guard !paths.isEmpty else { return }
-        try withCachedStatement(Self.selectFlagsSQL) { readStmt in
-            try withCachedStatement(Self.updateFlagsSQL) { writeStmt in
-                for p in paths {
-                    sqlite3_reset(readStmt)
-                    var rb = SQLBinder(stmt: readStmt); rb.text(p)
-                    switch sqlite3_step(readStmt) {
-                    case SQLITE_ROW: break
-                    case SQLITE_DONE: continue
-                    default: throw SearchIndexError.stepFailed(String(cString: sqlite3_errmsg(db)))
-                    }
-                    let d = Self.decodeAndComputeFlags(stmt: readStmt)
-                    guard d.next != d.cur else { continue }
-                    sqlite3_reset(writeStmt)
-                    var wb = SQLBinder(stmt: writeStmt)
-                    wb.int32(d.next.metaOK); wb.int32(d.next.featState); wb.int32(d.next.musState); wb.text(p)
-                    try Self.stepDone(writeStmt, db: db)
-                }
-            }
-        }
-    }
-
-    private static func hasAnyDerivedRows(db: OpaquePointer) -> Bool {
-        queryInt64("SELECT 1 FROM file_metadata LIMIT 1;", db: db) != nil
-            || queryInt64("SELECT 1 FROM audio_embeddings LIMIT 1;", db: db) != nil
-    }
+    private static let musicalStateSQL = """
+    CASE WHEN f.category = 'audio' THEN
+        CASE COALESCE(m.musical_analysis_status, 'pending')
+            WHEN 'done' THEN 1
+            WHEN 'failed' THEN 2
+            WHEN 'notApplicable' THEN 3
+            ELSE 0
+        END
+    ELSE 0 END
+    """
 
     private func hasConflictingFileSignature(path: String, fileSize: Int64, mtime: TimeInterval) throws -> Bool {
         try withCachedStatement("SELECT file_size, mtime FROM files WHERE path = ?;") { stmt in
@@ -758,9 +725,6 @@ public actor SQLiteSearchIndex {
             try deleteFileRows(paths: removed, db: db)
             try pruneAnalysisCaches(paths: removed.filter { path in !roots.contains { LibraryFolder.contains(path, under: $0) } }, db: db)
             try insertEntries(upserts, db: db)
-            if !upserts.isEmpty && Self.hasAnyDerivedRows(db: db) {
-                try refreshAnalysisFlags(paths: upserts.map(\.path), db: db)
-            }
             if upserts.count >= 256 || removed.count >= 256 {
                 try Self.execSQL("ANALYZE files;", db: db)
             }
@@ -794,16 +758,13 @@ public actor SQLiteSearchIndex {
         guard !changes.isEmpty else { return false }
 
         try Self.withTransaction(db: db) {
-            try withCachedStatement("UPDATE files SET file_size = ?, mtime = ?, meta_ok = 0, feat_state = 0, mus_state = 0 WHERE path = ? AND library_id = ?;") { write in
+            try withCachedStatement("UPDATE files SET file_size = ?, mtime = ? WHERE path = ? AND library_id = ?;") { write in
                 for file in changes {
                     sqlite3_reset(write)
                     var b = SQLBinder(stmt: write)
                     b.int64(file.fileSize); b.double(file.mtime); b.text(file.path); b.text(owner)
                     try Self.stepDone(write, db: db)
                 }
-            }
-            if Self.hasAnyDerivedRows(db: db) {
-                try refreshAnalysisFlags(paths: changes.map(\.path), db: db)
             }
             try Task.checkCancellation()
         }
@@ -889,15 +850,13 @@ public actor SQLiteSearchIndex {
         let sql = """
         INSERT INTO files (
             library_id, library_name, path, name, parent_path,
-            display_parent_path, search_text, category, file_size, mtime,
-            meta_ok, feat_state, mus_state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
+            display_parent_path, search_text, category, file_size, mtime
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(path) DO UPDATE SET
             library_id = excluded.library_id, library_name = excluded.library_name,
             name = excluded.name, parent_path = excluded.parent_path,
             display_parent_path = excluded.display_parent_path, search_text = excluded.search_text,
-            category = excluded.category, file_size = excluded.file_size, mtime = excluded.mtime,
-            meta_ok = 0, feat_state = 0, mus_state = 0;
+            category = excluded.category, file_size = excluded.file_size, mtime = excluded.mtime;
         """
         try withCachedStatement(sql) { stmt in
             for entry in entries {
@@ -1267,7 +1226,6 @@ public actor SQLiteSearchIndex {
                     }
                 }
             }
-            try refreshAnalysisFlags(paths: writtenPaths, db: db)
             if records.count >= 256 {
                 try Self.execSQL("ANALYZE file_metadata;", db: db)
             }
@@ -1284,11 +1242,6 @@ public actor SQLiteSearchIndex {
         try Self.withTransaction(db: db) {
             embeddingsChanged = try writeEmbeddings(embeddings, db: db)
             try writeMusicalAnalyses(musical, db: db)
-            var touched = Set<String>()
-            touched.reserveCapacity(embeddings.count + musical.count)
-            for e in embeddings { touched.insert((e.path as NSString).standardizingPath) }
-            for m in musical { touched.insert(m.source?.path ?? (m.path as NSString).standardizingPath) }
-            try refreshAnalysisFlags(paths: Array(touched), db: db)
         }
         if embeddingsChanged { similarityGeneration &+= 1 }
     }
@@ -1371,7 +1324,7 @@ public actor SQLiteSearchIndex {
         )
     }
 
-    // MARK: - Pending Background Work Queries (Backed by Partial Queue Indexes)
+    // MARK: - Pending Background Work Queries (Derived From Cache Tables)
 
     private static let fileMetadataJoin = """
     LEFT JOIN file_metadata m ON m.path = f.path AND m.file_size = f.file_size
@@ -1409,23 +1362,27 @@ public actor SQLiteSearchIndex {
             SELECT f.library_id, f.library_name, f.path, f.name, f.parent_path,
                    f.display_parent_path, f.category, f.file_size, f.mtime, f.id
             FROM files f
+            \(Self.fileMetadataJoin)
             WHERE f.library_id IN (\(ph)) AND f.id > ?
-              AND f.category IN ('audio', 'midi', 'impulseResponse') AND f.meta_ok = 0
+              AND f.category IN ('audio', 'midi', 'impulseResponse') AND m.path IS NULL
             ORDER BY f.id LIMIT ?;
             """
         } else {
-            let needsEmbExpr = embeddings ? "(f.feat_state = 0)" : "0"
-            let needsMusExpr = musical ? "(f.category = 'audio' AND f.meta_ok = 1 AND f.mus_state = 0)" : "0"
-            let filterExtra = (embeddings && musical) ? "" : (embeddings ? " AND f.feat_state = 0" : " AND f.category = 'audio' AND f.meta_ok = 1 AND f.mus_state = 0")
+            let embeddingPending = "\(Self.embeddingStateSQL) = 0"
+            let musicalPending = "f.category = 'audio' AND m.path IS NOT NULL AND \(Self.musicalStateSQL) = 0"
+            let needed = [embeddings ? embeddingPending : nil, musical ? musicalPending : nil].compactMap { $0 }
+            let needsEmbExpr = embeddings ? "(\(embeddingPending))" : "0"
+            let needsMusExpr = musical ? "(\(musicalPending))" : "0"
             sql = """
             SELECT f.library_id, f.library_name, f.path, f.name, f.parent_path,
                    f.display_parent_path, f.category, f.file_size, f.mtime, f.id,
                    \(Self.metadataColumnsOnly), (\(needsEmbExpr)), (\(needsMusExpr))
             FROM files f
             \(Self.fileMetadataJoin)
+            \(Self.audioEmbeddingJoin)
             WHERE f.library_id IN (\(ph)) AND f.id > ?
               AND f.category IN ('audio', 'impulseResponse')
-              AND (f.feat_state = 0 OR (f.category = 'audio' AND f.meta_ok = 1 AND f.mus_state = 0))\(filterExtra)
+              AND (\(needed.joined(separator: " OR ")))
             ORDER BY f.id LIMIT ?;
             """
         }
@@ -1493,7 +1450,10 @@ public actor SQLiteSearchIndex {
         try withCachedStatement(readEmbSQL) { readStmt in
             try withCachedStatement(writeEmbSQL) { writeStmt in
                 for r in records {
-                    guard r.modelVersion == FileMetadataRecord.currentEmbeddingModelVersion else { continue }
+                    let validDoneVector = r.status != .done ||
+                        (r.dimensions == AudioFeatureExtractor.expectedDimensions &&
+                         r.vectorFloat16Data.count == r.dimensions * MemoryLayout<Float16>.stride)
+                    guard r.modelVersion == FileMetadataRecord.currentEmbeddingModelVersion, validDoneVector else { continue }
                     let stdPath = (r.path as NSString).standardizingPath
                     if try hasConflictingFileSignature(path: stdPath, fileSize: r.fileSize, mtime: r.mtime) { continue }
                     sqlite3_reset(readStmt)
@@ -1613,7 +1573,7 @@ public actor SQLiteSearchIndex {
         guard let db, !activeLibraryIDs.isEmpty else { return ([], 0) }
         let range = Self.prefixRange(for: folderPrefix)
         let ph = Self.placeholders(activeLibraryIDs.count)
-        let sql = "SELECT id, feat_state FROM files WHERE library_id IN (\(ph)) AND category IN ('audio', 'impulseResponse') AND path >= ? AND path < ?;"
+        let sql = "SELECT id FROM files WHERE library_id IN (\(ph)) AND category IN ('audio', 'impulseResponse') AND path >= ? AND path < ?;"
         var ids = Set<Int64>()
         var total = 0
         try Self.withStatement(sql, db: db) { stmt in
@@ -1622,27 +1582,27 @@ public actor SQLiteSearchIndex {
             b.text(range.low); b.text(range.high)
             try Self.stepRows(stmt, db: db) { raw in
                 total += 1
-                if sqlite3_column_int(raw, 1) == 1 { ids.insert(sqlite3_column_int64(raw, 0)) }
+                ids.insert(sqlite3_column_int64(raw, 0))
             }
         }
         return (ids, total)
     }
 
-    private static func embeddingScanSQL(libraryCount: Int, folderPrefix: String?) -> String {
+    private static func embeddingScanSQL(selection: String = "f.id, e.vector", libraryCount: Int, folderPrefix: String?) -> String {
         let ph = placeholders(libraryCount)
-        var whereClauses = ["f.library_id IN (\(ph))", "e.model_version = ?", "e.status = 'done'", "e.dimensions = ?"]
+        var whereClauses = ["f.library_id IN (\(ph))", "e.model_version = ?", "e.status = 'done'", "e.dimensions = ?", "length(e.vector) = ?"]
         if folderPrefix != nil { whereClauses.append("(f.path >= ? AND f.path < ?)") }
         let fromClause = folderPrefix == nil
             ? "FROM audio_embeddings e CROSS JOIN files f ON f.path = e.path AND f.file_size = e.file_size AND abs(f.mtime - e.mtime) < 0.001"
             : "FROM files f CROSS JOIN audio_embeddings e ON e.path = f.path AND e.file_size = f.file_size AND abs(e.mtime - f.mtime) < 0.001"
-        return "SELECT f.id, e.vector \(fromClause) WHERE \(whereClauses.joined(separator: " AND "));"
+        return "SELECT \(selection) \(fromClause) WHERE \(whereClauses.joined(separator: " AND "));"
     }
 
     private static func bindEmbeddingScan(
         _ b: inout SQLBinder, libraryIDs: Set<UUID>, dimensions: Int, folderPrefix: String?
     ) {
         for id in libraryIDs { b.text(id.uuidString) }
-        b.int(FileMetadataRecord.currentEmbeddingModelVersion); b.int(dimensions)
+        b.int(FileMetadataRecord.currentEmbeddingModelVersion); b.int(dimensions); b.int(dimensions * MemoryLayout<UInt16>.stride)
         if let folderPrefix {
             let range = prefixRange(for: folderPrefix)
             b.text(range.low); b.text(range.high)
@@ -1660,9 +1620,12 @@ public actor SQLiteSearchIndex {
         }
         let gen = currentSimilarityGeneration()
         let totalAudio = audioFileCount(activeLibraryIDs: scope.libraryIDs, folderPrefix: scope.folder)
-        let expectedRows = countAudioFiles(activeLibraryIDs: scope.libraryIDs, folderPrefix: scope.folder, extraWhere: " AND feat_state = 1")
-        let sql = Self.embeddingScanSQL(libraryCount: scope.libraryIDs.count, folderPrefix: scope.folder)
         let dims = scope.dimensions
+        let countSQL = Self.embeddingScanSQL(selection: "COUNT(*)", libraryCount: scope.libraryIDs.count, folderPrefix: scope.folder)
+        let expectedRows = Int(Self.queryInt64(countSQL, db: db) { b in
+            Self.bindEmbeddingScan(&b, libraryIDs: scope.libraryIDs, dimensions: dims, folderPrefix: scope.folder)
+        } ?? 0)
+        let sql = Self.embeddingScanSQL(libraryCount: scope.libraryIDs.count, folderPrefix: scope.folder)
         let expectedByteLen = dims * MemoryLayout<UInt16>.stride
 
         var ids: [Int64] = []
@@ -1865,21 +1828,25 @@ public actor SQLiteSearchIndex {
         try Self.execSQL("DELETE FROM file_usage;", db: db)
     }
 
-    // MARK: - Diagnostics & Cache Management (Covering Index O(groups) + Cache)
+    // MARK: - Diagnostics & Cache Management
 
     public func resetAnalysisCaches() throws {
         guard let db else { return }
         try Self.withTransaction(db: db) {
             try Self.execSQL("DELETE FROM file_metadata;", db: db)
             try Self.execSQL("DELETE FROM audio_embeddings;", db: db)
-            try Self.execSQL("UPDATE files SET meta_ok = 0, feat_state = 0, mus_state = 0;", db: db)
         }
         similarityGeneration &+= 1
     }
 
     public func musicalPendingCount(activeLibraryIDs: Set<UUID>) -> Int {
         guard let db, !activeLibraryIDs.isEmpty, !Task.isCancelled else { return 0 }
-        let sql = "SELECT COUNT(*) FROM files WHERE library_id IN (\(Self.placeholders(activeLibraryIDs.count))) AND category = 'audio' AND mus_state = 0;"
+        let sql = """
+        SELECT COUNT(*) FROM files f
+        \(Self.fileMetadataJoin)
+        WHERE f.library_id IN (\(Self.placeholders(activeLibraryIDs.count)))
+          AND f.category = 'audio' AND \(Self.musicalStateSQL) = 0;
+        """
         return Int(Self.queryInt64(sql, db: db) { b in for id in activeLibraryIDs { b.text(id.uuidString) } } ?? 0)
     }
 
@@ -1897,10 +1864,12 @@ public actor SQLiteSearchIndex {
         }
 
         let sql = """
-        SELECT category, meta_ok, feat_state, mus_state, COUNT(*)
-        FROM files
-        WHERE library_id IN (\(Self.placeholders(activeLibraryIDs.count)))
-        GROUP BY library_id, category, mus_state, feat_state, meta_ok;
+        SELECT f.category, (m.path IS NOT NULL), (\(Self.embeddingStateSQL)), (\(Self.musicalStateSQL)), COUNT(*)
+        FROM files f
+        \(Self.fileMetadataJoin)
+        \(Self.audioEmbeddingJoin)
+        WHERE f.library_id IN (\(Self.placeholders(activeLibraryIDs.count)))
+        GROUP BY f.category, (m.path IS NOT NULL), (\(Self.embeddingStateSQL)), (\(Self.musicalStateSQL));
         """
         var totalFiles = 0, metaEligible = 0, totalAudio = 0, metaIndexed = 0
         var embReady = 0, embFailed = 0, embNA = 0
