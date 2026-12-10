@@ -220,10 +220,10 @@ struct AlgorithmicRedesignTests {
         #expect(meta.noteCount == 0)
     }
 
-    // MARK: - 6. AnalysisAuthority & Two-Stage Exact FP16 Similarity Equivalence
+    // MARK: - 6. AnalysisAuthority & Exact FP16 Similarity Equivalence
 
-    @Test("AnalysisAuthority enforces precedence/freshness and two-stage FP16 similarity matches brute-force Float32 bit-for-bit")
-    func analysisAuthorityAndTwoStageFP16SimilarityExactEquivalence() async throws {
+    @Test("AnalysisAuthority enforces precedence/freshness and FP16 similarity matches brute-force Float32 bit-for-bit")
+    func analysisAuthorityAndFP16SimilarityExactEquivalence() async throws {
         // Part A: AnalysisAuthority invariants
         let embedded = FileMetadataRecord(
             path: "/lib/loop.wav", fileSize: 1000, mtime: 50.0, duration: 4.0,
@@ -257,7 +257,7 @@ struct AlgorithmicRedesignTests {
         #expect(merged.rootNote?.midiNote == 36 && merged.rootNoteSource == MetadataSource.analyzed)
         #expect(merged.bpmConflictNote == nil)
 
-        // Part B: Two-stage FP16 similarity screening exactness (unit + non-unit + cutoff ties + folder subsumption)
+        // Part B: FP16 similarity exactness (unit + non-unit + cutoff ties + folder subsumption)
         let root = try makeTempDir("glint-fp16-exact")
         defer { try? fm.removeItem(at: root) }
 
@@ -366,7 +366,7 @@ struct AlgorithmicRedesignTests {
             }
             .prefix(12)
 
-        // Cold load + two-stage FP16 screening (must match brute-force Float32 ordering & scores within FP32 ULP)
+        // Cold load + FP16 exact scoring (must match brute-force Float32 ordering & scores within FP32 ULP)
         let coldRes = try await engine.findSimilar(to: entries[0], activeLibraryIDs: [libID], folderPrefix: nil, limit: 12)
         #expect(coldRes.matches.count == 12)
         for (actual, exp) in zip(coldRes.matches, expectedAll) {

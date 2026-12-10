@@ -37,8 +37,6 @@ internal struct CompactSimilaritySnapshot: Sendable {
     var float16Matrix: [UInt16]
     let dimensions: Int
     let totalAudio: Int
-    /// Upper bound on `||x_i||_2` across all rows, guaranteeing exact two-stage FP16 screening for arbitrary vectors.
-    var maxRowNorm: Float
 
     var rowCount: Int { fileIDs.count }
 }
@@ -47,9 +45,7 @@ internal struct CompactSimilaritySnapshot: Sendable {
 ///
 /// Resolves the RAM-vs-speed-vs-exactness tradeoff structurally:
 /// - Stores embeddings as compact IEEE-754 binary16 (`−50%` RAM vs Float32), evicted to 0 MB on hide.
-/// - Screens all rows via hardware ARMv8.2-A `SIMD8<Float16>` FMA (`~0.3 ms` for 20k×512) using a
-///   mathematically airtight Higham rounding bound (`2·ε`), then verifies ONLY the shortlist with exact
-///   Float32 `vImageConvert_Planar16FtoPlanarF(kvImageDoNotTile)` + `vDSP_mmul` (`−19%` faster than full Float32!).
+/// - Converts rows to Float32 in bounded tiles and computes exact cosine scores with Accelerate `vDSP_mmul`.
 /// - Runs on its own actor so similarity compute never blocks `SQLiteSearchIndex` queries.
 public actor SimilaritySearchEngine {
     private let searchIndex: SQLiteSearchIndex
@@ -192,9 +188,6 @@ public actor SimilaritySearchEngine {
         let byteLen = dims * MemoryLayout<UInt16>.stride
         float16Data.withUnsafeBytes { src in
             guard let base = src.baseAddress else { return }
-            let normSq = approxFloat16RowNormSq(rawPtr: base, dimensions: dims)
-            let rowBound: Float = normSq.isFinite ? sqrt(normSq * 1.05) : .infinity
-            if !rowBound.isFinite || rowBound > snap.maxRowNorm { snap.maxRowNorm = rowBound }
             let rowOffset: Int
             if let idx = snap.fileIDs.firstIndex(of: rowID) {
                 rowOffset = idx * dims
@@ -209,22 +202,6 @@ public actor SimilaritySearchEngine {
         }
     }
 
-    internal nonisolated static func approxFloat16RowNormSq(rawPtr: UnsafeRawPointer, dimensions: Int) -> Float {
-        guard dimensions > 0, dimensions & 7 == 0 else { return .infinity }
-        let vecs = dimensions >> 3
-        let ptr = rawPtr.assumingMemoryBound(to: SIMD8<Float16>.self)
-        var a0 = SIMD8<Float16>.zero, a1 = SIMD8<Float16>.zero
-        var j = 0
-        while j + 1 < vecs {
-            let v0 = ptr[j], v1 = ptr[j + 1]
-            a0.addProduct(v0, v0); a1.addProduct(v1, v1)
-            j += 2
-        }
-        if j < vecs { let v = ptr[j]; a0.addProduct(v, v) }
-        let s = Float(a0.sum()) + Float(a1.sum())
-        return s.isFinite ? s : .infinity
-    }
-
     private static func selectExactTopK(
         snapshot: CompactSimilaritySnapshot,
         query: [Float],
@@ -237,102 +214,8 @@ public actor SimilaritySearchEngine {
             return ([], -.infinity, [])
         }
 
-        if dims & 7 == 0, rows > limit * 4, snapshot.maxRowNorm.isFinite, snapshot.maxRowNorm > 0 {
-            var q16 = [Float16](unsafeUninitializedCapacity: dims) { _, c in c = dims }
-            var q16Sq: Float = 0, qDiffSq: Float = 0
-            for j in 0..<dims {
-                let qf = query[j], qh = Float16(qf), qhf = Float(qh)
-                q16[j] = qh; q16Sq += qhf * qhf
-                let diff = qf - qhf; qDiffSq += diff * diff
-            }
-            let q16Norm = sqrt(q16Sq), qDiffNorm = sqrt(qDiffSq)
-            let laneSteps = Float(((dims + 15) >> 4) + 8)
-            let u: Float = 1.0 / 2048.0
-            if q16Norm.isFinite, qDiffNorm.isFinite, snapshot.maxRowNorm * q16Norm < 512.0, laneSteps * u < 0.25 {
-                let gamma = (laneSteps * u) / (1.0 - laneSteps * u)
-                let eps = snapshot.maxRowNorm * (gamma * q16Norm + qDiffNorm) + 1e-4
-                let approx = computeApproxFloat16Scores(snapshot.float16Matrix, rowCount: rows, dimensions: dims, query16: q16)
-                let shortlist = buildGuaranteedShortlist(
-                    approx: approx, fileIDs: snapshot.fileIDs,
-                    allowedIDs: allowedIDs, excludingRowID: excludingRowID, limit: limit, margin: 2.0 * eps
-                )
-                if shortlist.count <= (rows >> 1) {
-                    if shortlist.isEmpty { return ([], -.infinity, []) }
-                    let exact = scoreFloat16RowsExact(snapshot.float16Matrix, rows: shortlist, dimensions: dims, query: query)
-                    let shortIDs = shortlist.map { snapshot.fileIDs[$0] }
-                    return selectTopKByRowID(scores: exact, fileIDs: shortIDs, allowedIDs: nil, excludingRowID: nil, limit: limit)
-                }
-            }
-        }
-
         let scores = computeCosineScoresTiled(float16Matrix: snapshot.float16Matrix, rowCount: rows, dimensions: dims, query: query)
         return selectTopKByRowID(scores: scores, fileIDs: snapshot.fileIDs, allowedIDs: allowedIDs, excludingRowID: excludingRowID, limit: limit)
-    }
-
-    private static func computeApproxFloat16Scores(_ float16Matrix: [UInt16], rowCount: Int, dimensions: Int, query16: [Float16]) -> [Float] {
-        var approx = [Float](unsafeUninitializedCapacity: rowCount) { _, c in c = rowCount }
-        let vecs = dimensions >> 3
-        float16Matrix.withUnsafeBytes { mRaw in
-            query16.withUnsafeBytes { qRaw in
-                approx.withUnsafeMutableBufferPointer { sBuf in
-                    guard let mBase = mRaw.baseAddress, let qBase = qRaw.baseAddress, let sPtr = sBuf.baseAddress else { return }
-                    let mPtr = mBase.assumingMemoryBound(to: SIMD8<Float16>.self)
-                    let qPtr = qBase.assumingMemoryBound(to: SIMD8<Float16>.self)
-                    var r = 0
-                    while r + 1 < rowCount {
-                        let r0 = mPtr.advanced(by: r * vecs), r1 = mPtr.advanced(by: (r + 1) * vecs)
-                        var a0 = SIMD8<Float16>.zero, a1 = SIMD8<Float16>.zero
-                        var b0 = SIMD8<Float16>.zero, b1 = SIMD8<Float16>.zero
-                        var j = 0
-                        while j + 1 < vecs {
-                            let q0 = qPtr[j], q1 = qPtr[j + 1]
-                            a0.addProduct(r0[j], q0); a1.addProduct(r0[j + 1], q1)
-                            b0.addProduct(r1[j], q0); b1.addProduct(r1[j + 1], q1)
-                            j += 2
-                        }
-                        if j < vecs { let q0 = qPtr[j]; a0.addProduct(r0[j], q0); b0.addProduct(r1[j], q0) }
-                        sPtr[r] = Float(a0.sum()) + Float(a1.sum())
-                        sPtr[r + 1] = Float(b0.sum()) + Float(b1.sum())
-                        r += 2
-                    }
-                    if r < rowCount {
-                        let r0 = mPtr.advanced(by: r * vecs)
-                        var a0 = SIMD8<Float16>.zero, a1 = SIMD8<Float16>.zero
-                        var j = 0
-                        while j + 1 < vecs { a0.addProduct(r0[j], qPtr[j]); a1.addProduct(r0[j + 1], qPtr[j + 1]); j += 2 }
-                        if j < vecs { a0.addProduct(r0[j], qPtr[j]) }
-                        sPtr[r] = Float(a0.sum()) + Float(a1.sum())
-                    }
-                }
-            }
-        }
-        return approx
-    }
-
-    private static func buildGuaranteedShortlist(
-        approx: [Float], fileIDs: [Int64], allowedIDs: Set<Int64>?, excludingRowID: Int64?, limit: Int, margin: Float
-    ) -> [Int] {
-        var heap = TopKHeap<Float>(limit: limit)
-        let precedes: (Float, Float) -> Bool = { $0 > $1 }
-        for i in 0..<approx.count {
-            let s = approx[i]
-            if heap.isFull, let worst = heap.worst(precedes: precedes), s.isFinite, s <= worst { continue }
-            let fid = fileIDs[i]
-            if fid == excludingRowID || (allowedIDs != nil && !allowedIDs!.contains(fid)) { continue }
-            guard s.isFinite else { continue }
-            if !heap.isFull { heap.appendUnchecked(s) } else { heap.replaceWorst(with: s, precedes: precedes) }
-        }
-        let cutoff = heap.isFull ? (heap.worst(precedes: precedes) ?? -.infinity) - margin : -.infinity
-        var shortlist: [Int] = []
-        shortlist.reserveCapacity(min(approx.count, limit * 4))
-        for i in 0..<approx.count {
-            let s = approx[i]
-            if s.isFinite && s < cutoff { continue }
-            let fid = fileIDs[i]
-            if fid == excludingRowID || (allowedIDs != nil && !allowedIDs!.contains(fid)) { continue }
-            shortlist.append(i)
-        }
-        return shortlist
     }
 
     @inline(__always)
@@ -344,21 +227,6 @@ public actor SimilaritySearchEngine {
         var dstV = vImage_Buffer(data: dst, height: vImagePixelCount(rows),
                                  width: vImagePixelCount(dimensions), rowBytes: dimensions * MemoryLayout<Float>.stride)
         vImageConvert_Planar16FtoPlanarF(&srcV, &dstV, vImage_Flags(kvImageDoNotTile))
-    }
-
-    private static func scoreFloat16RowsExact(_ float16Matrix: [UInt16], rows: [Int], dimensions: Int, query: [Float]) -> [Float] {
-        let count = rows.count
-        var tile = [Float](unsafeUninitializedCapacity: count * dimensions) { _, c in c = count * dimensions }
-        float16Matrix.withUnsafeBufferPointer { mBuf in
-            tile.withUnsafeMutableBufferPointer { tBuf in
-                guard let mBase = mBuf.baseAddress, let tBase = tBuf.baseAddress else { return }
-                for (dstRow, srcRow) in rows.enumerated() {
-                    unpackFloat16Rows(src: mBase.advanced(by: srcRow * dimensions),
-                                      dst: tBase.advanced(by: dstRow * dimensions), rows: 1, dimensions: dimensions)
-                }
-            }
-        }
-        return computeCosineScores(matrix: tile, rowCount: count, dimensions: dimensions, query: query)
     }
 
     internal static func computeCosineScoresTiled(float16Matrix: [UInt16], rowCount: Int, dimensions: Int, query: [Float]) -> [Float] {
