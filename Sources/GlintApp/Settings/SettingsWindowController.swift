@@ -195,7 +195,7 @@ private struct SettingsRootView: View {
                 if let error = vm.hotKeyErrorMessage {
                     Text(error).font(.caption).foregroundStyle(.orange)
                 } else {
-                    Text("Exclusive and system-wide; no Accessibility permission. Requires ⌘, ⌥, or ⌃.")
+                    Text("Exclusive system-wide shortcut; no Accessibility permission. When active, it takes precedence over conflicting shortcuts. Requires ⌘, ⌥, or ⌃.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

@@ -18,7 +18,7 @@ SamplePanel は **Apple シリコン Mac** の最新世代の macOS を対象と
 2. ファイル名で検索するか、`loop bpm:120-140`、`vocal key:Am -wet`、`type:midi` などのフィルタを使います。パネル表示中は `⌘F` で検索欄へ移動、`⌘K` で検索範囲を切り替え、編集中やポップオーバー表示中でなければ `Esc` でパネルを閉じます。
 3. **Hover** または **Select** で試聴します。**Preview BPM Sync** は MIDI と条件を満たす音声の試聴テンポだけを変更します。ファイルを DAW にドラッグするときは、試聴テンポに関係なく元のファイルを渡します。
 
-**4本指タップ**で開くには、**Settings… → General → Allowed Apps Only** で DAW を追加するか、**All Apps (Global)** を選びます。初期状態の許可リストは空です。**Settings… → General → Keyboard Shortcut Activation** ではシステム全体で使えるキーボードショートカットも設定できます。macOS の Carbon HotKeys を使い、SamplePanel 動作中は排他的に登録されます。アクセシビリティ権限は不要です。4本指タップは macOS の非公開 API を使用しているため、OS や機器によって動作しない場合があります。その場合もキーボードショートカットとメニューバーから開けます。
+**4本指タップ**で開くには、**Settings… → General → Allowed Apps Only** で DAW を追加するか、**All Apps (Global)** を選びます。初期状態の許可リストは空です。**Settings… → General → Keyboard Shortcut Activation** ではシステム全体で使えるキーボードショートカットも設定できます。macOS の Carbon HotKeys を使い、SamplePanel 動作中は排他的に登録されます。アクセシビリティ権限は不要です。登録に成功した場合は同じキー組み合わせを使う他アプリより優先されるため、DAW と衝突しない組み合わせを選んでください。4本指タップは macOS の非公開 API を使用しているため、OS や機器によって動作しない場合があります。その場合もキーボードショートカットとメニューバーから開けます。
 
 SamplePanel はベータ版です。BPM・キー・ルート音の推定が外れたり、結果が出なかったりすることがあります。MIDI 試聴はすべての機器の演奏を完全に再現するものではなく、ドラッグ＆ドロップもすべての DAW で検証したわけではありません。
 
