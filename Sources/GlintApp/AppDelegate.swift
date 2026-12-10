@@ -169,6 +169,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let settings = settingsStore.settings
+        hotKeyController.update(settings.globalHotKey)
 
         menu.addItem(ActionMenuItem(title: panelController.isVisible ? "Hide \(AppIdentity.displayName)" : "Open \(AppIdentity.displayName)") { [weak self] in
             self?.panelController.toggleManually()
