@@ -183,7 +183,9 @@ struct RedesignRegressionTests {
         try await reader.recordDropUsage(entries: [entry], at: 5)
         try await reader.recordDropUsage(entries: [entry], at: 7)
         // Fail the final derived CREATE INDEX, after the old tables and FTS have already been dropped in the transaction.
-        let stale = SQLiteSearchIndex.currentSchemaVersion - 1
+        // Use v7 so this exercises the destructive legacy rebuild path rather than the
+        // schema-compatible v8 -> v9 in-place Unicode projection migration.
+        let stale: Int32 = 7
         try execSQL(url, """
             PRAGMA user_version = \(stale);
             DROP INDEX idx_meta_duration;
@@ -205,6 +207,109 @@ struct RedesignRegressionTests {
             #expect(await index.metadata(forPath: entry.path) == nil)
             #expect(await index.usageStats(forPath: entry.path) == prior)
         }
+    }
+
+    @Test("The v8 Unicode projection migration preserves rows, analysis caches, flags, and usage")
+    func unicodeProjectionMigrationPreservesCaches() async throws {
+        let dir = try tempDir("glint-unicode-migration")
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("index.sqlite")
+        let libID = UUID()
+        let entry = FileEntry(
+            path: "/Samples/Café ＫＩＣＫ ①.wav",
+            displayParentPath: "Samples",
+            libraryID: libID,
+            libraryName: "Samples",
+            fileSize: 1234,
+            modificationTime: 42
+        )
+
+        let original = try SQLiteSearchIndex(databaseURL: url)
+        try await original.syncLibrary(libraryID: libID, entries: [entry])
+        try await original.upsertMetadata([
+            FileMetadataRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                               duration: 1.2, bpm: 128, bpmSource: .analyzed, musicalAnalysisStatus: .done)
+        ])
+        try await original.upsertEmbedding(
+            path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+            modelVersion: FileMetadataRecord.currentEmbeddingModelVersion,
+            dimensions: AudioFeatureExtractor.expectedDimensions,
+            vectorFloat16Data: Data(repeating: 0x3C, count: AudioFeatureExtractor.expectedDimensions * 2),
+            status: .done
+        )
+        try await original.recordDropUsage(entries: [entry], at: 100)
+
+        // Re-create the v8 persisted projection exactly: canonical lowercase composition,
+        // but no compatibility/diacritic folding. Then stamp the database as v8.
+        try execSQL(url, """
+            UPDATE files SET search_text = 'samples/café ｋｉｃｋ ①.wav' WHERE path = '/Samples/Café ＫＩＣＫ ①.wav';
+            PRAGMA user_version = 8;
+            """)
+
+        let migrated = try SQLiteSearchIndex(databaseURL: url)
+        #expect(await migrated.schemaVersion() == SQLiteSearchIndex.currentSchemaVersion)
+        #expect(await migrated.fileCount() == 1)
+
+        for query in ["cafe kick", "café ＫＩＣＫ", "cafe kick 1"] {
+            let hits = try await migrated.search(query: SearchQuery(query), activeLibraryIDs: [libID])
+            #expect(hits.map(\.path) == [entry.path])
+        }
+
+        #expect(await migrated.metadata(forPath: entry.path)?.bpm == 128)
+        #expect(await migrated.embeddingStatus(for: entry) == .done)
+        #expect(await migrated.embeddingVectorRecord(forPath: entry.path) != nil)
+        #expect(await migrated.usageStats(forPath: entry.path)?.useCount == 1)
+        let progress = await migrated.analysisProgressSummary(activeLibraryIDs: [libID])
+        #expect(progress.metadataIndexedCount == 1)
+        #expect(progress.embeddingsReadyCount == 1)
+
+        // Exercise the bounded multi-batch migration path (>512 rows) as well.
+        let batchDir = try tempDir("glint-unicode-migration-batch")
+        defer { try? fm.removeItem(at: batchDir) }
+        let batchURL = batchDir.appendingPathComponent("index.sqlite")
+        let batchEntries = (0..<600).map {
+            FileEntry(path: "/Samples/ＫＩＣＫ \($0).wav", displayParentPath: "Samples", libraryID: libID, libraryName: "Samples")
+        }
+        let batchOriginal = try SQLiteSearchIndex(databaseURL: batchURL)
+        try await batchOriginal.syncLibrary(libraryID: libID, entries: batchEntries)
+        try execSQL(batchURL, """
+            UPDATE files SET search_text = replace(search_text, 'kick', 'ｋｉｃｋ');
+            PRAGMA user_version = 8;
+            """)
+        async let firstMigration = Task.detached { try SQLiteSearchIndex(databaseURL: batchURL) }.value
+        async let secondMigration = Task.detached { try SQLiteSearchIndex(databaseURL: batchURL) }.value
+        let migratedConnections = try await [firstMigration, secondMigration]
+        for connection in migratedConnections {
+            #expect(await connection.schemaVersion() == SQLiteSearchIndex.currentSchemaVersion)
+        }
+        let batchHits = try await migratedConnections[0].search(query: SearchQuery("kick"), activeLibraryIDs: [libID])
+        #expect(batchHits.count == 600)
+    }
+
+    @Test("Benchmark: v8 Unicode projection migration rewrites 20,000 rows in place")
+    func unicodeProjectionMigrationBenchmark() async throws {
+        let dir = try tempDir("glint-unicode-migration-benchmark")
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("index.sqlite")
+        let libID = UUID()
+        let entries = (0..<20_000).map {
+            FileEntry(path: "/Samples/Café ＫＩＣＫ \(String(format: "%04d", $0)).wav",
+                      displayParentPath: "Samples", libraryID: libID, libraryName: "Samples")
+        }
+        let original = try SQLiteSearchIndex(databaseURL: url)
+        try await original.syncLibrary(libraryID: libID, entries: entries)
+        try execSQL(url, """
+            UPDATE files SET search_text = replace(replace(search_text, 'cafe', 'café'), 'kick', 'ｋｉｃｋ');
+            PRAGMA user_version = 8;
+            """)
+
+        let started = CFAbsoluteTimeGetCurrent()
+        let migrated = try SQLiteSearchIndex(databaseURL: url)
+        let migrationMs = (CFAbsoluteTimeGetCurrent() - started) * 1000
+        let hits = try await migrated.search(query: SearchQuery("cafe kick"), activeLibraryIDs: [libID], limit: 1)
+        print(String(format: "[BENCH] 20,000-row all-non-ASCII v8->v9 migration=%.1f ms", migrationMs))
+        #expect(hits.count == 1)
+        #expect(await migrated.fileCount() == 20_000)
     }
 
     @Test("An unknown newer cache schema is rejected without rewriting the stored rows")

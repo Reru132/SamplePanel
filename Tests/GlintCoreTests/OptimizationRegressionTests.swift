@@ -51,7 +51,8 @@ struct OptimizationRegressionTests {
         #expect(hits.first?.usageStats?.useCount == 1)
         #expect(await index.embeddingStatus(for: entry) == .done)
         #expect(try await index.search(query: SearchQuery("café -カ\u{3099}ート\u{3099}ル"), activeLibraryIDs: [id]).isEmpty)
-        #expect(try await index.search(query: SearchQuery("ｃａｆé"), activeLibraryIDs: [id]).isEmpty)
+        // Compatibility width is now folded only in the search projection; the stored path bytes remain exact.
+        #expect(try await index.search(query: SearchQuery("ｃａｆé"), activeLibraryIDs: [id]).map(\.path) == [entry.path])
         try sql(url, "INSERT INTO files_fts(files_fts, rank) VALUES('integrity-check', 1);")
     }
 

@@ -281,7 +281,7 @@ private struct SQLRow {
 public actor SQLiteSearchIndex {
     /// Bump when the persisted search projection, cache schema or analysis output changes.
     /// `file_usage` is user data and is not versioned with these derived tables.
-    public static let currentSchemaVersion: Int32 = 8
+    public static let currentSchemaVersion: Int32 = 9
 
     private var db: OpaquePointer?
     private let databasePath: String
@@ -435,6 +435,56 @@ public actor SQLiteSearchIndex {
 
     // MARK: - Rebuildable Index Schema
 
+    /// v8 and v9 share the same table layout; only the Unicode normalization projected into
+    /// `files.search_text` changed. Rewrite that projection in place so file rows, metadata,
+    /// embeddings, progress flags and usage history survive the upgrade. The v8 FTS update
+    /// trigger incrementally maintains `files_fts` inside the same transaction.
+    private static func migrateV8SearchProjection(db: OpaquePointer) throws {
+        let selectSQL = "SELECT id, name, display_parent_path, search_text FROM files WHERE id > ? ORDER BY id LIMIT 512;"
+        try withStatement(selectSQL, db: db) { select in
+            try withStatement("UPDATE files SET search_text = ? WHERE id = ?;", db: db) { update in
+                func columnText(_ stmt: OpaquePointer, _ index: Int32) -> String {
+                    guard let c = sqlite3_column_text(stmt, index) else { return "" }
+                    return String(cString: c)
+                }
+                var lastID: Int64 = 0
+                while true {
+                    sqlite3_reset(select)
+                    sqlite3_clear_bindings(select)
+                    var selectBind = SQLBinder(stmt: select)
+                    selectBind.int64(lastID)
+                    var batch: [(id: Int64, name: String, parent: String, old: String)] = []
+                    var reachedEnd = false
+                    rowLoop: while batch.count < 512 {
+                        switch sqlite3_step(select) {
+                        case SQLITE_ROW:
+                            batch.append((sqlite3_column_int64(select, 0), columnText(select, 1), columnText(select, 2), columnText(select, 3)))
+                        case SQLITE_DONE:
+                            reachedEnd = true
+                            break rowLoop
+                        default:
+                            throw SearchIndexError.stepFailed(String(cString: sqlite3_errmsg(db)))
+                        }
+                    }
+                    sqlite3_reset(select)
+                    guard let batchLast = batch.last else { return }
+                    for row in batch {
+                        let folded = SearchQuery.makeSearchText(displayParentPath: row.parent, name: row.name)
+                        guard folded != row.old else { continue }
+                        sqlite3_reset(update)
+                        sqlite3_clear_bindings(update)
+                        var b = SQLBinder(stmt: update)
+                        b.text(folded)
+                        b.int64(row.id)
+                        try stepDone(update, db: db)
+                    }
+                    guard !reachedEnd else { return }
+                    lastID = batchLast.id
+                }
+            }
+        }
+    }
+
     private static func cacheSchemaVersion(db: OpaquePointer) throws -> Int32 {
         try withStatement("PRAGMA user_version;", db: db) { stmt in
             guard sqlite3_step(stmt) == SQLITE_ROW else {
@@ -464,6 +514,14 @@ public actor SQLiteSearchIndex {
         }
 
         guard existingVersion != currentSchemaVersion else { return }
+
+        if existingVersion == 8 && currentSchemaVersion == 9 {
+            try withTransaction(db: db) {
+                try migrateV8SearchProjection(db: db)
+                try execSQL("PRAGMA user_version = \(currentSchemaVersion);", db: db)
+            }
+            return
+        }
 
         // Do not migrate old search rows or delete the database file: file_usage is irreplaceable.
         // Recreate only the named derived tables. SQLite also removes their attached triggers/indexes.
@@ -950,7 +1008,9 @@ public actor SQLiteSearchIndex {
         }
 
         for token in query.positiveTokens {
-            let coveredByFTS = token.utf8.count >= 3 && token.utf8.allSatisfy { $0 < 128 }
+            let coveredByFTS = token.utf8.count >= 3
+                && token.utf8.allSatisfy { $0 < 128 }
+                && token.unicodeScalars.allSatisfy { !CharacterSet.whitespacesAndNewlines.contains($0) }
             if !coveredByFTS {
                 whereClauses.append("instr(f.search_text, ?) > 0")
                 bindActions.append { $0.text(token) }

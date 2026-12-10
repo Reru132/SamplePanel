@@ -38,6 +38,87 @@ struct SearchIndexTests {
         #expect(Set(shortTok.map(\.name)) == Set(["Modern Kick 01.wav", "Snare 01.wav"]))
     }
 
+    @Test("Unicode compatibility, canonical composition, and diacritic variants find the same sample")
+    func unicodeFoldingSearchSemantics() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libID = UUID()
+        let entries = [
+            FileEntry(path: "/Samples/Café Noir.wav", displayParentPath: "Samples", libraryID: libID, libraryName: "Samples"),
+            FileEntry(path: "/Samples/Cafe\u{0301} Decomposed.wav", displayParentPath: "Samples", libraryID: libID, libraryName: "Samples"),
+            FileEntry(path: "/Samples/Cafe Plain.wav", displayParentPath: "Samples", libraryID: libID, libraryName: "Samples"),
+            FileEntry(path: "/Samples/ＫＩＣＫ ①.wav", displayParentPath: "Samples", libraryID: libID, libraryName: "Samples"),
+            FileEntry(path: "/Samples/ｷｯｸ Snare.wav", displayParentPath: "Samples", libraryID: libID, libraryName: "Samples"),
+            FileEntry(path: "/Samples/Straße Bass.wav", displayParentPath: "Samples", libraryID: libID, libraryName: "Samples"),
+            FileEntry(path: "/Samples/ガード Synth.wav", displayParentPath: "Samples", libraryID: libID, libraryName: "Samples"),
+            FileEntry(path: "/Samples/ｶﾞｰﾄﾞ Pad.wav", displayParentPath: "Samples", libraryID: libID, libraryName: "Samples"),
+            FileEntry(path: "/Samples/A´B Hit.wav", displayParentPath: "Samples", libraryID: libID, libraryName: "Samples")
+        ]
+        try await index.syncLibrary(libraryID: libID, entries: entries)
+
+        func names(_ raw: String) async throws -> Set<String> {
+            Set(try await index.search(query: SearchQuery(raw), activeLibraryIDs: [libID]).map(\.name))
+        }
+
+        let cafeNames: Set<String> = ["Café Noir.wav", "Cafe\u{0301} Decomposed.wav", "Cafe Plain.wav"]
+        #expect(try await names("cafe") == cafeNames)
+        #expect(try await names("café") == cafeNames)
+        #expect(try await names("cafe\u{0301}") == cafeNames)
+
+        #expect(try await names("kick") == ["ＫＩＣＫ ①.wav"])
+        #expect(try await names("ＫＩＣＫ") == ["ＫＩＣＫ ①.wav"])
+        #expect(try await names("kick 1") == ["ＫＩＣＫ ①.wav"])
+
+        #expect(try await names("キック") == ["ｷｯｸ Snare.wav"])
+        #expect(try await names("ｷｯｸ") == ["ｷｯｸ Snare.wav"])
+        #expect(try await names("strasse") == ["Straße Bass.wav"])
+        #expect(try await names("straße") == ["Straße Bass.wav"])
+
+        // Japanese voicing marks are phonemic, not optional accents. Half-width voiced
+        // katakana must still recompose to the same precomposed full-width spelling.
+        let guardNames: Set<String> = ["ガード Synth.wav", "ｶﾞｰﾄﾞ Pad.wav"]
+        #expect(try await names("ガード") == guardNames)
+        #expect(try await names("ｶﾞｰﾄﾞ") == guardNames)
+        #expect(try await names("カード").isEmpty)
+
+        // A standalone spacing accent folds to whitespace in Unicode compatibility form;
+        // it must not become a whitespace keyword matching every spaced file name.
+        #expect(SearchQuery("´").positiveTokens == ["´"])
+        #expect(try await names("´").isEmpty)
+        #expect(try await names("a´b") == ["A´B Hit.wav"])
+
+        // Exclusion uses the same folded matching semantics.
+        #expect(try await names("noir -cafe").isEmpty)
+
+        // The streaming/unregistered-file fallback uses the identical normalization path.
+        let unregistered = entries[0]
+        #expect(SearchQuery("cafe").matches(entry: unregistered))
+        #expect(SearchQuery("café").matches(entry: unregistered))
+
+        #expect(SearchQuery.normalizeSearchText("ＫＩＣＫ ①") == "kick 1")
+        #expect(SearchQuery.normalizeSearchText("ｷｯｸ") == "キック")
+        #expect(SearchQuery.normalizeSearchText("Cafe\u{0301}") == "cafe")
+    }
+
+    @Test("Real APFS unregistered-folder scans use the same Unicode folding semantics")
+    func unicodeFoldingUnregisteredFilesystemScan() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("glint-unicode-scan-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for name in ["Cafe\u{0301} ＫＩＣＫ ①.wav", "ｶﾞｰﾄﾞ Pad.wav"] {
+            #expect(FileManager.default.createFile(atPath: root.appendingPathComponent(name).path, contents: Data()))
+        }
+
+        func scan(_ raw: String) -> [String] {
+            var matches: [String] = []
+            DirectoryScanner.searchUnregisteredFolder(rootPath: root.path, query: SearchQuery(raw)) { matches.append($0.name) }
+            return matches
+        }
+
+        #expect(scan("cafe kick 1") == ["Cafe\u{0301} ＫＩＣＫ ①.wav"])
+        #expect(scan("café ｋｉｃｋ") == ["Cafe\u{0301} ＫＩＣＫ ①.wav"])
+        #expect(scan("ガード") == ["ｶﾞｰﾄﾞ Pad.wav"])
+    }
+
     @Test("Special punctuation in search query never breaks FTS5 syntax")
     func specialCharactersSafety() async throws {
         let index = try SQLiteSearchIndex(inMemory: true)

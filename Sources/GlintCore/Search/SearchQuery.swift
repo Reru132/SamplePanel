@@ -252,7 +252,8 @@ public struct SearchFilterState: Equatable, Sendable {
 }
 
 /// Extended multi-keyword AND search query with exclusion and structured metadata filters:
-/// - Space-separated order-independent case-insensitive substring AND keywords (`modern kick`)
+/// - Space-separated order-independent Unicode-folded substring AND keywords (`modern kick`);
+///   case, canonical composition, compatibility width, and diacritic variants match equivalently
 /// - Exclusion tokens prefixed with `-` (`kick -loop`, `vocal -wet`)
 /// - Metadata filters: `bpm:128`, `bpm:120-140`, `bpm:>125`, `key:Am`, `dur:<0.3s`, `dur:1s-4s`,
 ///   `type:midi`, `ext:wav`, `sr:48k`, `bit:24`, `ch:mono`, plus negated forms (`-type:midi`, `-key:Am`).
@@ -347,8 +348,8 @@ public struct SearchQuery: Equatable, Sendable {
                 if handledField { continue }
             }
 
-            let lowerBody = Self.normalizeSearchText(String(body))
-            if isNegated { exc.append(lowerBody) } else { pos.append(lowerBody) }
+            let normalizedBody = Self.normalizeSearchToken(String(body))
+            if isNegated { exc.append(normalizedBody) } else { pos.append(normalizedBody) }
         }
 
         self.positiveTokens = pos
@@ -394,7 +395,7 @@ public struct SearchQuery: Equatable, Sendable {
         let categoryChanged = state.category != previous.category
         let keyChanged = state.key != previous.key
         let exclusions = state.excludedKeywords
-            .map { Self.normalizeSearchText($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            .map { Self.normalizeSearchToken($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             .filter { !$0.isEmpty }
         let exclusionsChanged = Set(exclusions) != Set(previous.excludedKeywords)
         var bpmChanged = false
@@ -421,9 +422,31 @@ public struct SearchQuery: Equatable, Sendable {
         return parts.joined(separator: " ")
     }
 
-    static func normalizeSearchText(_ value: String) -> String {
+    /// Canonical lowercase form that preserves compatibility distinctions while making
+    /// canonically equivalent file names use one representation.
+    static func canonicalSearchText(_ value: String) -> String {
         let lower = value.lowercased()
         return lower.utf8.allSatisfy { $0 < 128 } ? lower : lower.precomposedStringWithCanonicalMapping
+    }
+
+    /// Search matching form. Compatibility composition folds full-width ASCII and half-width
+    /// katakana; Unicode case/diacritic folding then makes the same spelling findable across
+    /// accented and unaccented representations. The ASCII fast path is byte-for-byte unchanged.
+    static func normalizeSearchText(_ value: String) -> String {
+        let lower = value.lowercased()
+        guard !lower.utf8.allSatisfy({ $0 < 128 }) else { return lower }
+        return lower.precomposedStringWithCompatibilityMapping.folding(
+            options: [.caseInsensitive, .diacriticInsensitive],
+            locale: Locale(identifier: "en_US_POSIX")
+        ).precomposedStringWithCanonicalMapping
+    }
+
+    /// Compatibility decomposition can turn a standalone spacing accent (for example `´`)
+    /// into plain whitespace. Never let that whitespace-only result act as a keyword that
+    /// matches every spaced file name; retain the canonical token so it simply has no hit.
+    private static func normalizeSearchToken(_ value: String) -> String {
+        let folded = normalizeSearchText(value).trimmingCharacters(in: .whitespacesAndNewlines)
+        return folded.isEmpty ? canonicalSearchText(value) : folded
     }
 
     public static func makeSearchText(displayParentPath: String, name: String) -> String {
