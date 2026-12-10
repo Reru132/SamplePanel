@@ -49,6 +49,7 @@ public struct ExtractedAudioEmbedding: Sendable {
 /// Empirical tuning (macOS 27.2.1, Apple Silicon):
 /// - `windowDuration = 0.5s` with non-overlapping windows: short one-shots still emit a clean padded
 ///   window, while loops/pads avoid pooling twice the number of nearly redundant overlapping windows.
+/// - Input is trailing zero-padded to a complete window when needed so no final audio segment is omitted.
 /// - Files shorter than `0.55s` are trailing zero-padded so `AudioFeaturePrint` emits 1 clean window.
 /// - Files longer than `20s` sample up to 3 representative 6s excerpts (start/middle/late) for bounded latency.
 /// - Float16 quantization reduces SQLite/RAM footprint by 50% (1,024 B/file) with <0.0001 cosine error.
@@ -239,7 +240,9 @@ public enum AudioFeatureExtractor {
         let trimStart = leadingSilenceOffset(rawSamples, sampleRate: sampleRate)
         let activeCount = rawSamples.count - trimStart
         let minFrames = Int(ceil(sampleRate * minPaddedDuration))
-        let targetFrames = max(activeCount, minFrames)
+        let windowFrames = max(1, Int((sampleRate * windowDuration).rounded()))
+        let coveredFrames = ((activeCount + windowFrames - 1) / windowFrames) * windowFrames
+        let targetFrames = max(coveredFrames, minFrames)
 
         let pcmBuffer: AVAudioPCMBuffer?
         if let session {

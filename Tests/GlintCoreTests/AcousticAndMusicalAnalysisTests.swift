@@ -619,6 +619,33 @@ struct AcousticAndMusicalAnalysisTests {
         #expect(postRes.matches.first?.entry.name == "kick_quiet_24dB.wav")
     }
 
+    @Test("FeaturePrint non-overlapping windows cover final partial samples")
+    func featurePrintCoversFinalPartialWindow() async throws {
+        let sampleRate = 44100.0
+        let frameCount = Int(sampleRate * 0.75)
+        let headFrames = Int(sampleRate * 0.5)
+        var lowTail = [Float](repeating: 0, count: frameCount)
+        var highTail = [Float](repeating: 0, count: frameCount)
+        for i in 0..<frameCount {
+            let head = 0.003 * sin(Float(i) * 0.173)
+            lowTail[i] = head
+            highTail[i] = head
+        }
+        for i in headFrames..<frameCount {
+            let t = Float(i) / Float(sampleRate)
+            lowTail[i] = 0.8 * sin(2 * .pi * 100 * t)
+            highTail[i] = 0.8 * sin(2 * .pi * 4000 * t)
+        }
+
+        let session = AudioFeatureExtractor.BatchSession()
+        let low = try await AudioFeatureExtractor.extractEmbedding(fromMonoSamples: lowTail, sampleRate: sampleRate, session: session)
+        let high = try await AudioFeatureExtractor.extractEmbedding(fromMonoSamples: highTail, sampleRate: sampleRate, session: session)
+        var dot: Float = 0
+        for i in 0..<low.dimensions { dot += low.vectorFloat32[i] * high.vectorFloat32[i] }
+        #expect(low.windowCount == 2)
+        #expect(dot < 0.95, "Final partial-window audio must affect the embedding; cosine was \(dot)")
+    }
+
     // MARK: - 6. Duration-Grid BPM Regression Suite
 
     private func makeSlowPadProgression(
