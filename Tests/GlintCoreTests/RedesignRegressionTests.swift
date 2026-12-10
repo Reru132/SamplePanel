@@ -25,6 +25,24 @@ struct RedesignRegressionTests {
         }
     }
 
+    private func queryInt(_ url: URL, _ sql: String) throws -> Int {
+        var db: OpaquePointer?
+        guard sqlite3_open(url.path, &db) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            throw SearchIndexError.openFailed(url.path)
+        }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw SearchIndexError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            throw SearchIndexError.stepFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        return Int(sqlite3_column_int(stmt, 0))
+    }
+
     // MARK: - 1. LRUCache Zero-Leak & Trim Tests
 
     private final class WeakBox: @unchecked Sendable {
@@ -222,6 +240,24 @@ struct RedesignRegressionTests {
         #expect(await index.schemaVersion() == future)
         #expect(await index.fileCount() == 1)
         #expect(await index.usageStats(forPath: entry.path)?.firstUsedAt == 11)
+    }
+
+    @Test("An existing current-schema database drops only the redundant progress index")
+    func dropsProgressIndexWithoutRebuildingRows() async throws {
+        let dir = try tempDir("glint-drop-progress-index")
+        defer { try? fm.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("index.sqlite"), id = UUID()
+        let entry = FileEntry(path: "/Fixture/kick.wav", libraryID: id)
+        let index = try SQLiteSearchIndex(databaseURL: url)
+        try await index.syncLibrary(libraryID: id, entries: [entry])
+        try await index.recordDropUsage(entries: [entry], at: 3)
+        try execSQL(url, "CREATE INDEX idx_files_progress ON files(library_id, category, mus_state, feat_state, meta_ok);")
+
+        let reopened = try SQLiteSearchIndex(databaseURL: url)
+        #expect(try queryInt(url, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_files_progress';") == 0)
+        #expect(await reopened.schemaVersion() == SQLiteSearchIndex.currentSchemaVersion)
+        #expect(await reopened.fileCount() == 1)
+        #expect(await reopened.usageStats(forPath: entry.path)?.firstUsedAt == 3)
     }
 
     @Test("Warm progress follows both connections and the current checkpointed footprint")
