@@ -335,6 +335,7 @@ struct RedesignRegressionTests {
         #expect(summary.musicalFailedCount == 1)
         #expect(summary.musicalNotApplicableCount == 1)
         #expect(summary.musicalPendingCount == 1)
+        #expect(await index.embeddingVectorRecord(forPath: entries[1].path) == nil)
         #expect(Set(await index.pendingEmbeddingEntries(activeLibraryIDs: [libID]).map(\.path)) == [entries[1].path, entries[2].path])
         #expect(await index.pendingMusicalAnalysisEntries(activeLibraryIDs: [libID]).map(\.path) == [entries[3].path])
     }
