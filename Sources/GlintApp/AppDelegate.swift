@@ -15,6 +15,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var searchIndex: SQLiteSearchIndex!
     private var libraryManager: LibraryManager!
     private var multitouchMonitor: MultitouchMonitor!
+    private var hotKeyController: GlobalHotKeyController!
     private var panelController: PanelController!
     private var settingsWindowController: SettingsWindowController?
     private var statusItem: NSStatusItem!
@@ -64,6 +65,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         UITestHooks.shared.install(panelController: panelController, audioEngine: audioEngine)
         #endif
 
+        hotKeyController = GlobalHotKeyController()
+        hotKeyController.onTrigger = { [weak self] in
+            self?.panelController.toggleManually()
+        }
+        hotKeyController.update(settingsStore.settings.globalHotKey)
+
         multitouchMonitor = MultitouchMonitor(config: settingsStore.settings.tapConfig)
         multitouchMonitor.onFourFingerTap = { [weak self] in self?.handleFourFingerTap() }
         multitouchMonitor.start(initiallyActive: shouldListenForMultitouchNow())
@@ -75,7 +82,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.updateMultitouchListeningState()
+                guard let self else { return }
+                self.hotKeyController.update(self.settingsStore.settings.globalHotKey)
+                self.updateMultitouchListeningState()
             }
         }
         setupStatusBarItem()
@@ -170,6 +179,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         statusInfo.isEnabled = false
         menu.addItem(statusInfo)
 
+        if let hotKey = settings.globalHotKey {
+            let suffix = hotKeyController.status == .active ? "" : " — registration failed"
+            let hotKeyInfo = NSMenuItem(title: "Hotkey: \(hotKey.displayString)\(suffix)", action: nil, keyEquivalent: "")
+            hotKeyInfo.isEnabled = false
+            menu.addItem(hotKeyInfo)
+        }
+
         let modeDesc = settings.activationMode == .global
             ? "Trigger: All Apps (Global)"
             : "Trigger: Allowed Apps (\(settings.allowedApps.count))"
@@ -206,7 +222,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 settingsStore: settingsStore,
                 libraryManager: libraryManager,
                 multitouchMonitor: multitouchMonitor,
-                audioEngine: audioEngine
+                audioEngine: audioEngine,
+                globalHotKeyController: hotKeyController
             )
             controller.onClose = { [weak self] in
                 self?.settingsWindowController = nil

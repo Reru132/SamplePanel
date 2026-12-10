@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import GlintCore
 import ServiceManagement
 import SwiftUI
@@ -12,18 +13,23 @@ private final class SettingsModel {
     let libraries: LibraryManager
     let monitor: MultitouchMonitor
     let engine: AudioPreviewEngine
+    let hotKeys: GlobalHotKeyController
     var settings: AppSettings
     var tapDuration: Double
     var swipePercent: Double
     var launchAtLogin: Bool
     var loginMessage: String?
+    var hotKeyStatus: GlobalHotKeyStatus
 
     init(_ store: SettingsStore, _ libraries: LibraryManager, _ monitor: MultitouchMonitor,
-         _ engine: AudioPreviewEngine) {
+         _ engine: AudioPreviewEngine, _ hotKeys: GlobalHotKeyController) {
         self.store = store
         self.libraries = libraries
         self.monitor = monitor
         self.engine = engine
+        self.hotKeys = hotKeys
+        hotKeys.update(store.settings.globalHotKey)
+        self.hotKeyStatus = hotKeys.status
         let s = store.settings
         settings = s
         tapDuration = s.tapConfig.maxTapDuration * 1000
@@ -36,6 +42,26 @@ private final class SettingsModel {
             self.store.update { $0[keyPath: key] = value }
             self.settings = self.store.settings
         })
+    }
+
+    func setGlobalHotKey(_ shortcut: GlobalKeyboardShortcut?) {
+        store.update { $0.globalHotKey = shortcut }
+        settings = store.settings
+        hotKeys.update(settings.globalHotKey)
+        hotKeyStatus = hotKeys.status
+    }
+
+    func setHotKeyRecording(_ recording: Bool) {
+        hotKeys.setSuspended(recording)
+        hotKeyStatus = hotKeys.status
+    }
+
+    var hotKeyErrorMessage: String? {
+        guard case .failed(let code) = hotKeyStatus else { return nil }
+        if code == eventHotKeyExistsErr {
+            return "This shortcut is already in use. Choose a different combination."
+        }
+        return "macOS could not register this shortcut (error \(code)). Choose a different combination."
     }
 
     func setLogin(_ enabled: Bool) {
@@ -105,9 +131,10 @@ private struct SettingsRootView: View {
             }.tabItem { Label("Diagnostics", systemImage: "waveform.path.ecg") }.tag(Pane.diagnostics)
         }
         .padding(16)
-        .frame(width: 540, height: 475)
+        .frame(width: 540, height: 535)
         .onReceive(NotificationCenter.default.publisher(for: SettingsStore.didChangeNotification).receive(on: DispatchQueue.main)) { _ in
             vm.settings = vm.store.settings
+            vm.hotKeyStatus = vm.hotKeys.status
         }
     }
 
@@ -149,6 +176,27 @@ private struct SettingsRootView: View {
                             }.frame(height: 120).clipShape(RoundedRectangle(cornerRadius: 6))
                         }
                     }
+                }
+            }
+            Section("Keyboard Shortcut Activation") {
+                HStack {
+                    Text("Global Hotkey")
+                    Spacer()
+                    KeyboardShortcutRecorder(
+                        shortcut: vm.settings.globalHotKey,
+                        onCapture: { captured in vm.setGlobalHotKey(captured) },
+                        onRecordingChanged: { recording in vm.setHotKeyRecording(recording) }
+                    )
+                    if vm.settings.globalHotKey != nil {
+                        Button("Clear") { vm.setGlobalHotKey(nil) }
+                            .controlSize(.small)
+                    }
+                }
+                if let error = vm.hotKeyErrorMessage {
+                    Text(error).font(.caption).foregroundStyle(.orange)
+                } else {
+                    Text("Exclusive and system-wide; no Accessibility permission. Requires ⌘, ⌥, or ⌃.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             Section("Panel Display & Startup") {
@@ -296,9 +344,9 @@ private struct DiagnosticSettings: View {
 public final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     public var onClose: (() -> Void)?
 
-    public init(settingsStore: SettingsStore, libraryManager: LibraryManager, multitouchMonitor: MultitouchMonitor,
-                audioEngine: AudioPreviewEngine) {
-        let vm = SettingsModel(settingsStore, libraryManager, multitouchMonitor, audioEngine)
+    init(settingsStore: SettingsStore, libraryManager: LibraryManager, multitouchMonitor: MultitouchMonitor,
+                audioEngine: AudioPreviewEngine, globalHotKeyController: GlobalHotKeyController) {
+        let vm = SettingsModel(settingsStore, libraryManager, multitouchMonitor, audioEngine, globalHotKeyController)
         let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsRootView(vm: vm)))
         window.title = "\(AppIdentity.displayName) Settings"
         window.styleMask = [.titled, .closable]
@@ -310,7 +358,9 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     public func present() {
-        NSApp.activate()
+        // Cooperative `activate()` does not activate an accessory app on macOS 26/27, so its
+        // Settings window cannot receive keyboard input. The older AppKit entry point still does.
+        NSApp.activate(ignoringOtherApps: true)
         window?.center()
         window?.makeKeyAndOrderFront(nil)
     }

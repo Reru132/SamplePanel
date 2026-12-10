@@ -24,6 +24,90 @@ public enum PanelPositionMode: String, Codable, Sendable, CaseIterable {
     }
 }
 
+public struct KeyboardShortcutModifiers: OptionSet, Codable, Hashable, Sendable {
+    public let rawValue: UInt32
+
+    public init(rawValue: UInt32) {
+        self.rawValue = rawValue
+    }
+
+    public static let command = KeyboardShortcutModifiers(rawValue: 1 << 0)
+    public static let option = KeyboardShortcutModifiers(rawValue: 1 << 1)
+    public static let control = KeyboardShortcutModifiers(rawValue: 1 << 2)
+    public static let shift = KeyboardShortcutModifiers(rawValue: 1 << 3)
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        self.init(rawValue: try container.decode(UInt32.self))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+
+    public var containsActivationModifier: Bool {
+        !intersection([.command, .option, .control]).isEmpty
+    }
+
+    public var hasOnlySupportedFlags: Bool {
+        rawValue & ~UInt32(0xF) == 0
+    }
+}
+
+/// A persisted physical-key global shortcut. `keyName` is display metadata; the key code
+/// remains stable across input-source changes, matching how macOS global hotkeys are registered.
+public struct GlobalKeyboardShortcut: Codable, Equatable, Sendable {
+    public var keyCode: UInt16
+    public var modifiers: KeyboardShortcutModifiers
+    public var keyName: String
+
+    public init?(keyCode: UInt16, modifiers: KeyboardShortcutModifiers, keyName: String) {
+        guard modifiers.containsActivationModifier,
+              modifiers.hasOnlySupportedFlags,
+              !Self.modifierKeyCodes.contains(keyCode),
+              !keyName.isEmpty else { return nil }
+        self.keyCode = keyCode
+        self.modifiers = modifiers
+        self.keyName = keyName
+    }
+
+    public var isValid: Bool {
+        modifiers.containsActivationModifier && modifiers.hasOnlySupportedFlags &&
+            !Self.modifierKeyCodes.contains(keyCode) && !keyName.isEmpty
+    }
+
+    public var displayString: String {
+        var text = ""
+        if modifiers.contains(.control) { text += "⌃" }
+        if modifiers.contains(.option) { text += "⌥" }
+        if modifiers.contains(.shift) { text += "⇧" }
+        if modifiers.contains(.command) { text += "⌘" }
+        return text + keyName
+    }
+
+    public static func keyName(keyCode: UInt16, charactersIgnoringModifiers characters: String?) -> String {
+        if let special = specialKeyNames[keyCode] { return special }
+        guard let characters, let scalar = characters.unicodeScalars.first,
+              characters.unicodeScalars.count == 1,
+              scalar.value >= 0x20, scalar.value != 0x7F else {
+            return "Key \(keyCode)"
+        }
+        return String(characters).uppercased()
+    }
+
+    private static let modifierKeyCodes: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
+
+    private static let specialKeyNames: [UInt16: String] = [
+        36: "↩", 48: "⇥", 49: "Space", 51: "⌫", 53: "⎋", 76: "⌤",
+        113: "F15", 114: "Help", 115: "↖", 116: "⇞", 117: "⌦", 119: "↘",
+        121: "⇟", 122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5",
+        97: "F6", 98: "F7", 100: "F8", 101: "F9", 109: "F10", 103: "F11",
+        111: "F12", 105: "F13", 107: "F14", 106: "F16", 64: "F17",
+        79: "F18", 80: "F19", 90: "F20", 123: "←", 124: "→", 125: "↓", 126: "↑"
+    ]
+}
+
 public struct AllowedApp: Identifiable, Hashable, Codable, Sendable {
     public var id: String { bundleIdentifier }
     public let bundleIdentifier: String
@@ -70,6 +154,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var tapConfig: FourFingerTapConfig
     public var launchAtLogin: Bool
     public var backgroundAnalysisEnabled: Bool
+    public var globalHotKey: GlobalKeyboardShortcut?
 
     public init(
         activationMode: ActivationMode = .allowlist,
@@ -78,7 +163,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         libraries: [LibraryFolder] = [],
         tapConfig: FourFingerTapConfig = FourFingerTapConfig(),
         launchAtLogin: Bool = false,
-        backgroundAnalysisEnabled: Bool = true
+        backgroundAnalysisEnabled: Bool = true,
+        globalHotKey: GlobalKeyboardShortcut? = nil
     ) {
         self.activationMode = activationMode
         self.panelPositionMode = panelPositionMode
@@ -87,6 +173,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.tapConfig = tapConfig
         self.launchAtLogin = launchAtLogin
         self.backgroundAnalysisEnabled = backgroundAnalysisEnabled
+        self.globalHotKey = globalHotKey?.isValid == true ? globalHotKey : nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -98,7 +185,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
             libraries: try c.decodeIfPresent([LibraryFolder].self, forKey: .libraries) ?? [],
             tapConfig: try c.decodeIfPresent(FourFingerTapConfig.self, forKey: .tapConfig) ?? FourFingerTapConfig(),
             launchAtLogin: try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false,
-            backgroundAnalysisEnabled: try c.decodeIfPresent(Bool.self, forKey: .backgroundAnalysisEnabled) ?? true
+            backgroundAnalysisEnabled: try c.decodeIfPresent(Bool.self, forKey: .backgroundAnalysisEnabled) ?? true,
+            globalHotKey: (try? c.decodeIfPresent(GlobalKeyboardShortcut.self, forKey: .globalHotKey)) ?? nil
         )
     }
 

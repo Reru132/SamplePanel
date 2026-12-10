@@ -142,6 +142,48 @@ struct PanelGeometryAndStateTests {
         #expect(store2.settings.panelPositionMode == .cursorCentered)
     }
 
+    @Test("Global hotkey settings validate physical keys, render standard symbols, and persist without breaking legacy settings")
+    func globalHotKeySettingsValidationAndPersistence() throws {
+        let shortcut = try #require(GlobalKeyboardShortcut(
+            keyCode: 49,
+            modifiers: [.control, .option, .shift, .command],
+            keyName: GlobalKeyboardShortcut.keyName(keyCode: 49, charactersIgnoringModifiers: " ")
+        ))
+        #expect(shortcut.displayString == "⌃⌥⇧⌘Space")
+        #expect(shortcut.isValid)
+
+        #expect(GlobalKeyboardShortcut(keyCode: 49, modifiers: [.shift], keyName: "Space") == nil)
+        #expect(GlobalKeyboardShortcut(keyCode: 49, modifiers: KeyboardShortcutModifiers(rawValue: 17), keyName: "Space") == nil)
+        #expect(GlobalKeyboardShortcut(keyCode: 55, modifiers: [.command], keyName: "⌘") == nil)
+        #expect(GlobalKeyboardShortcut(keyCode: 0, modifiers: [.command], keyName: "A") != nil)
+        #expect(GlobalKeyboardShortcut.keyName(keyCode: 126, charactersIgnoringModifiers: "\u{F700}") == "↑")
+        #expect(GlobalKeyboardShortcut.keyName(keyCode: 0, charactersIgnoringModifiers: "a") == "A")
+
+        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("glint_hotkey_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        let store1 = SettingsStore(storageURL: tmpURL)
+        #expect(store1.settings.globalHotKey == nil)
+        store1.update { $0.globalHotKey = shortcut }
+        let store2 = SettingsStore(storageURL: tmpURL)
+        #expect(store2.settings.globalHotKey == shortcut)
+
+        let persisted = try #require(String(data: Data(contentsOf: tmpURL), encoding: .utf8))
+        #expect(persisted.contains("\"globalHotKey\""))
+        #expect(persisted.contains("\"modifiers\" : 15"))
+
+        let invalidJSON = """
+        {
+          "activationMode": "allowlist",
+          "allowedApps": [{"bundleIdentifier": "com.cockos.reaper", "displayName": "REAPER"}],
+          "libraries": [],
+          "globalHotKey": {"keyCode": 55, "modifiers": 1, "keyName": "⌘"}
+        }
+        """
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(invalidJSON.utf8))
+        #expect(decoded.globalHotKey == nil)
+        #expect(decoded.allowedApps.count == 1)
+    }
+
     @Test("PanelStateMachine enforces tap gating, drag hide, drop finalization, and cancel restore")
     func panelStateMachineTransitions() {
         let sm = PanelStateMachine()
