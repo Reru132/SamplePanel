@@ -257,7 +257,7 @@ struct AlgorithmicRedesignTests {
         #expect(merged.rootNote?.midiNote == 36 && merged.rootNoteSource == MetadataSource.analyzed)
         #expect(merged.bpmConflictNote == nil)
 
-        // Part B: Two-stage FP16 similarity screening exactness (unit + non-unit + cutoff ties + folder subsumption)
+        // Part B: Two-stage FP16 similarity screening exactness (normalized rows + cutoff ties + folder subsumption)
         let root = try makeTempDir("glint-fp16-exact")
         defer { try? fm.removeItem(at: root) }
 
@@ -281,10 +281,13 @@ struct AlgorithmicRedesignTests {
         }
 
         func quantizeToFP16(_ vec: [Float]) -> (data: Data, quantized: [Float]) {
+            var normSq: Float = 0
+            for x in vec { normSq += x * x }
+            let invNorm = 1 / max(1e-6, sqrt(normSq))
             var data = Data(capacity: vec.count * 2)
             var quantized = [Float](repeating: 0, count: vec.count)
             for j in 0..<vec.count {
-                let h = Float16(vec[j])
+                let h = Float16(vec[j] * invNorm)
                 var bits = h.bitPattern
                 withUnsafeBytes(of: &bits) { data.append(contentsOf: $0) }
                 quantized[j] = Float(h)
@@ -338,9 +341,7 @@ struct AlgorithmicRedesignTests {
                 var v = [Float](repeating: 0, count: dims)
                 var normSq: Float = 0
                 for j in 0..<dims { let x = nextUnitFloat(); v[j] = x; normSq += x * x }
-                // Mix unit and non-unit scaled vectors (norm up to 2.2) to stress Higham bound.
-                let scale: Float = (i % 7 == 0) ? 2.2 : 1.0
-                let inv = scale / max(1e-6, sqrt(normSq))
+                let inv = 1 / max(1e-6, sqrt(normSq))
                 for j in 0..<dims { v[j] *= inv }
                 (payload, qVec) = quantizeToFP16(v)
             }
@@ -395,6 +396,16 @@ struct AlgorithmicRedesignTests {
             #expect(actual.entry.path == exp.entry.path)
             #expect(abs(actual.cosineSimilarity - exp.score) < 1e-6)
         }
+
+        // Non-unit vectors are outside the production embedding invariant and must not enter the cache.
+        let before = await index.embeddingVectorRecord(forPath: entries[0].path)?.data
+        let scaled = seedVector.map { $0 * 2.2 }
+        try await index.upsertEmbedding(
+            path: entries[0].path, fileSize: 4096, mtime: 1000.0,
+            modelVersion: FileMetadataRecord.currentEmbeddingModelVersion,
+            dimensions: dims, vectorFloat16Data: AudioFeatureExtractor.encodeFloat16Vector(scaled), status: .done
+        )
+        #expect(await index.embeddingVectorRecord(forPath: entries[0].path)?.data == before)
     }
 
     // MARK: - 7. FourFingerTapRecognizer Bounded Device Table

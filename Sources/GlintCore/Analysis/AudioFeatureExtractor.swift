@@ -469,4 +469,16 @@ public enum AudioFeatureExtractor {
             initializedCount = dimensions
         }
     }
+
+    /// Embeddings admitted to the similarity cache are unit vectors before binary16 quantization.
+    /// The 1% tolerance is deliberately far above the observed/quantization error while rejecting
+    /// unscaled vectors for which the screening error bound would not apply.
+    static func isQuantizedUnitNormVector(_ data: Data, dimensions: Int) -> Bool {
+        guard dimensions == expectedDimensions, let vector = decodeFloat16Vector(data, dimensions: dimensions) else { return false }
+        var sumSq: Float = 0
+        vDSP_svesq(vector, 1, &sumSq, vDSP_Length(vector.count))
+        guard sumSq.isFinite else { return false }
+        let norm = sqrt(sumSq)
+        return norm >= 0.99 && norm <= 1.01
+    }
 }

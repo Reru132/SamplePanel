@@ -581,7 +581,7 @@ struct AcousticAndMusicalAnalysisTests {
             let otherVersion = FileMetadataRecord.currentEmbeddingModelVersion + 1
             try await index.upsertEmbedding(path: first.path, fileSize: first.fileSize, mtime: first.modificationTime,
                 modelVersion: otherVersion, dimensions: AudioFeatureExtractor.expectedDimensions,
-                vectorFloat16Data: Data(repeating: 0x3C, count: AudioFeatureExtractor.expectedDimensions * 2), status: .done)
+                vectorFloat16Data: AudioFeatureExtractor.encodeFloat16Vector([1] + Array(repeating: 0, count: AudioFeatureExtractor.expectedDimensions - 1)), status: .done)
             let scope = SimilarityScope(libraryIDs: [libID], folder: nil, dimensions: AudioFeatureExtractor.expectedDimensions)
             #expect(try await index.loadCompactSimilaritySnapshot(scope: scope).snapshot.rowCount == 0)
             #expect(await index.pendingEmbeddingEntries(activeLibraryIDs: [libID]).count == entries.count)

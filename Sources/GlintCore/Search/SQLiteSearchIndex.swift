@@ -1494,6 +1494,8 @@ public actor SQLiteSearchIndex {
             try withCachedStatement(writeEmbSQL) { writeStmt in
                 for r in records {
                     guard r.modelVersion == FileMetadataRecord.currentEmbeddingModelVersion else { continue }
+                    if r.status == .done,
+                       !AudioFeatureExtractor.isQuantizedUnitNormVector(r.vectorFloat16Data, dimensions: r.dimensions) { continue }
                     let stdPath = (r.path as NSString).standardizingPath
                     if try hasConflictingFileSignature(path: stdPath, fileSize: r.fileSize, mtime: r.mtime) { continue }
                     sqlite3_reset(readStmt)
@@ -1650,13 +1652,12 @@ public actor SQLiteSearchIndex {
     }
 
     /// Loads compact Float16 (`[UInt16]`) embedding vectors directly via `memcpy` — half the memory footprint of Float32
-    /// and zero `vImage` work during SQLite I/O. Also tracks `maxRowNorm` in L1 while copying so exact FP16 screening
-    /// has an unconditional mathematical error bound even for arbitrary non-unit vectors.
+    /// and zero conversion or per-row validation work during SQLite I/O. Done rows are normalized at write time.
     internal func loadCompactSimilaritySnapshot(
         scope: SimilarityScope
     ) throws -> (snapshot: CompactSimilaritySnapshot, generation: SimilarityGeneration) {
         guard let db, scope.dimensions > 0, !scope.libraryIDs.isEmpty else {
-            return (CompactSimilaritySnapshot(scope: scope, fileIDs: [], float16Matrix: [], dimensions: scope.dimensions, totalAudio: 0, maxRowNorm: 0), currentSimilarityGeneration())
+            return (CompactSimilaritySnapshot(scope: scope, fileIDs: [], float16Matrix: [], dimensions: scope.dimensions, totalAudio: 0), currentSimilarityGeneration())
         }
         let gen = currentSimilarityGeneration()
         let totalAudio = audioFileCount(activeLibraryIDs: scope.libraryIDs, folderPrefix: scope.folder)
@@ -1670,7 +1671,6 @@ public actor SQLiteSearchIndex {
         var capacityRows = max(expectedRows, 16)
         var flat = [UInt16](unsafeUninitializedCapacity: capacityRows * dims) { _, c in c = capacityRows * dims }
         var rowCount = 0
-        var maxNormSq: Float = 0
 
         try Self.withStatement(sql, db: db) { stmt in
             var b = SQLBinder(stmt: stmt)
@@ -1688,16 +1688,11 @@ public actor SQLiteSearchIndex {
                 _ = flat.withUnsafeMutableBufferPointer { dstBuf in
                     memcpy(dstBuf.baseAddress!.advanced(by: rowCount * dims), rawPtr, expectedByteLen)
                 }
-                let normSq = SimilaritySearchEngine.approxFloat16RowNormSq(rawPtr: rawPtr, dimensions: dims)
-                if !normSq.isFinite { maxNormSq = .infinity }
-                else if normSq > maxNormSq { maxNormSq = normSq }
                 rowCount += 1
             }
         }
         if flat.count > rowCount * dims { flat.removeLast(flat.count - rowCount * dims) }
-        // Inflate norm bound slightly (+5%) to cover binary16 accumulation rounding during normSq.
-        let maxRowNorm: Float = maxNormSq.isFinite ? sqrt(maxNormSq * 1.05) : .infinity
-        return (CompactSimilaritySnapshot(scope: scope, fileIDs: ids, float16Matrix: flat, dimensions: dims, totalAudio: totalAudio, maxRowNorm: maxRowNorm), gen)
+        return (CompactSimilaritySnapshot(scope: scope, fileIDs: ids, float16Matrix: flat, dimensions: dims, totalAudio: totalAudio), gen)
     }
 
     public func entriesWithMetadataByPaths(_ paths: [String]) -> [String: FileEntry] {

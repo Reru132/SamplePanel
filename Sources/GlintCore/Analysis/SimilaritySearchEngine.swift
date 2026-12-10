@@ -37,8 +37,6 @@ internal struct CompactSimilaritySnapshot: Sendable {
     var float16Matrix: [UInt16]
     let dimensions: Int
     let totalAudio: Int
-    /// Upper bound on `||x_i||_2` across all rows, guaranteeing exact two-stage FP16 screening for arbitrary vectors.
-    var maxRowNorm: Float
 
     var rowCount: Int { fileIDs.count }
 }
@@ -52,6 +50,10 @@ internal struct CompactSimilaritySnapshot: Sendable {
 ///   Float32 `vImageConvert_Planar16FtoPlanarF(kvImageDoNotTile)` + `vDSP_mmul` (`−19%` faster than full Float32!).
 /// - Runs on its own actor so similarity compute never blocks `SQLiteSearchIndex` queries.
 public actor SimilaritySearchEngine {
+    /// Accepted embeddings are L2-normalized before Float16 quantization. Quantization error is bounded far below 1%;
+    /// this conservative bound makes exact screening independent of per-row norm bookkeeping.
+    private static let quantizedUnitRowNormBound: Float = 1.01
+
     private let searchIndex: SQLiteSearchIndex
     private var cachedSnapshot: CompactSimilaritySnapshot?
     private var cachedGeneration: SQLiteSearchIndex.SimilarityGeneration?
@@ -192,9 +194,6 @@ public actor SimilaritySearchEngine {
         let byteLen = dims * MemoryLayout<UInt16>.stride
         float16Data.withUnsafeBytes { src in
             guard let base = src.baseAddress else { return }
-            let normSq = approxFloat16RowNormSq(rawPtr: base, dimensions: dims)
-            let rowBound: Float = normSq.isFinite ? sqrt(normSq * 1.05) : .infinity
-            if !rowBound.isFinite || rowBound > snap.maxRowNorm { snap.maxRowNorm = rowBound }
             let rowOffset: Int
             if let idx = snap.fileIDs.firstIndex(of: rowID) {
                 rowOffset = idx * dims
@@ -209,22 +208,6 @@ public actor SimilaritySearchEngine {
         }
     }
 
-    internal nonisolated static func approxFloat16RowNormSq(rawPtr: UnsafeRawPointer, dimensions: Int) -> Float {
-        guard dimensions > 0, dimensions & 7 == 0 else { return .infinity }
-        let vecs = dimensions >> 3
-        let ptr = rawPtr.assumingMemoryBound(to: SIMD8<Float16>.self)
-        var a0 = SIMD8<Float16>.zero, a1 = SIMD8<Float16>.zero
-        var j = 0
-        while j + 1 < vecs {
-            let v0 = ptr[j], v1 = ptr[j + 1]
-            a0.addProduct(v0, v0); a1.addProduct(v1, v1)
-            j += 2
-        }
-        if j < vecs { let v = ptr[j]; a0.addProduct(v, v) }
-        let s = Float(a0.sum()) + Float(a1.sum())
-        return s.isFinite ? s : .infinity
-    }
-
     private static func selectExactTopK(
         snapshot: CompactSimilaritySnapshot,
         query: [Float],
@@ -237,7 +220,7 @@ public actor SimilaritySearchEngine {
             return ([], -.infinity, [])
         }
 
-        if dims & 7 == 0, rows > limit * 4, snapshot.maxRowNorm.isFinite, snapshot.maxRowNorm > 0 {
+        if dims & 7 == 0, rows > limit * 4 {
             var q16 = [Float16](unsafeUninitializedCapacity: dims) { _, c in c = dims }
             var q16Sq: Float = 0, qDiffSq: Float = 0
             for j in 0..<dims {
@@ -248,9 +231,9 @@ public actor SimilaritySearchEngine {
             let q16Norm = sqrt(q16Sq), qDiffNorm = sqrt(qDiffSq)
             let laneSteps = Float(((dims + 15) >> 4) + 8)
             let u: Float = 1.0 / 2048.0
-            if q16Norm.isFinite, qDiffNorm.isFinite, snapshot.maxRowNorm * q16Norm < 512.0, laneSteps * u < 0.25 {
+            if q16Norm.isFinite, qDiffNorm.isFinite, laneSteps * u < 0.25 {
                 let gamma = (laneSteps * u) / (1.0 - laneSteps * u)
-                let eps = snapshot.maxRowNorm * (gamma * q16Norm + qDiffNorm) + 1e-4
+                let eps = quantizedUnitRowNormBound * (gamma * q16Norm + qDiffNorm) + 1e-4
                 let approx = computeApproxFloat16Scores(snapshot.float16Matrix, rowCount: rows, dimensions: dims, query16: q16)
                 let shortlist = buildGuaranteedShortlist(
                     approx: approx, fileIDs: snapshot.fileIDs,

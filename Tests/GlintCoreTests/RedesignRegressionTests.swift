@@ -266,7 +266,7 @@ struct RedesignRegressionTests {
         try await index.upsertEmbedding(path: auth.path, fileSize: auth.fileSize, mtime: auth.modificationTime,
             modelVersion: FileMetadataRecord.currentEmbeddingModelVersion,
             dimensions: AudioFeatureExtractor.expectedDimensions,
-            vectorFloat16Data: Data(repeating: 0x3C, count: AudioFeatureExtractor.expectedDimensions * 2), status: .done)
+            vectorFloat16Data: AudioFeatureExtractor.encodeFloat16Vector([1] + Array(repeating: 0, count: AudioFeatureExtractor.expectedDimensions - 1)), status: .done)
         let summary = await index.analysisProgressSummary(activeLibraryIDs: [libID])
         #expect(summary.totalFiles == 3 && summary.metadataIndexedCount == 3)
         #expect(summary.embeddingsReadyCount == 1 && summary.embeddingsPendingCount == 2)
