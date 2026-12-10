@@ -508,10 +508,53 @@ public final class AudioPreviewEngine: @unchecked Sendable {
     }
 
     /// Updates cached metadata for the currently displayed/auditioned entry (e.g. when background DSP finishes).
+    /// Explicit user BPM corrections re-evaluate the active adaptation and swap at the relative playhead;
+    /// automatic metadata refreshes only update the cache used by the next preview.
     public func updateActiveMetadata(_ metadata: FileMetadataRecord) {
-        state.withLock { s in
-            guard let entry = s.currentEntry, metadata.matchesFile(entry) else { return }
+        enum MetadataAction {
+            case noop
+            case retriggerAudio(entry: FileEntry, meta: FileMetadataRecord?, autoPlay: Bool, progress: Double, requestID: UInt64, rollingToWake: RollingStereoPCM?)
+        }
+
+        let action: MetadataAction = state.withLock { s in
+            guard let entry = s.currentEntry, metadata.matchesFile(entry) else { return .noop }
+            let oldMetadata = s.currentEntryMetadata
+            guard oldMetadata != metadata else { return .noop }
             s.currentEntryMetadata = metadata
+
+            guard entry.isPreviewableAudio else { return .noop }
+            let involvesUserBPM = oldMetadata?.bpmSource == .user || metadata.bpmSource == .user
+            let config = s.currentTempoConfig
+            guard involvesUserBPM, config.isEnabled else { return .noop }
+
+            let audio = s.activeMedia.audioStream
+            let sourceDuration = s.activeMedia.sourceDuration
+            let wasPlaying = s.pendingStart || renderer.isPlaying
+            if !s.pendingStart, let sourceDuration {
+                let oldDecision = oldMetadata.map {
+                    TempoAdaptationPolicy.evaluate(entry: entry, metadata: $0, config: config, overrideDuration: sourceDuration)
+                }
+                let newDecision = TempoAdaptationPolicy.evaluate(entry: entry, metadata: metadata, config: config, overrideDuration: sourceDuration)
+                if oldDecision == newDecision {
+                    s.currentTempoState = newDecision.previewTempoState
+                    return .noop
+                }
+            }
+
+            let progress = s.pendingStart ? 0 : (audio.map { renderer.currentTimeSeconds / max(0.05, $0.playbackDuration) } ?? 0)
+            s.currentRequestID &+= 1
+            s.pendingStart = wasPlaying
+            return .retriggerAudio(
+                entry: entry, meta: metadata, autoPlay: wasPlaying,
+                progress: (progress > 0.01 && progress < 0.96) ? progress : 0,
+                requestID: s.currentRequestID, rollingToWake: audio?.rolling
+            )
+        }
+
+        if case .retriggerAudio(let entry, let meta, let autoPlay, let progress, let requestID, let rolling) = consume action {
+            rolling?.wakeProducer()
+            handleAudioPreview(entry: entry, metadata: meta, config: tempoConfig, autoPlay: autoPlay,
+                               startNormalized: progress, requestID: requestID)
         }
     }
 

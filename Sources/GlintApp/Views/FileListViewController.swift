@@ -865,6 +865,23 @@ public final class FileListViewController: NSViewController, NSTableViewDataSour
         }
     }
 
+    public func clearMetadataInPlace(_ paths: Set<String>) {
+        guard !paths.isEmpty, !entries.isEmpty else { return }
+        var rowsToRefresh = IndexSet()
+        for path in paths {
+            if let idx = rowIndexByPath[path], idx < entries.count, entries[idx].metadata != nil {
+                entries[idx].metadata = nil
+                rowsToRefresh.insert(idx)
+            }
+        }
+        if !rowsToRefresh.isEmpty {
+            if let path = rowToolTipPath, let row = rowIndexByPath[path], rowsToRefresh.contains(row) {
+                dismissRowToolTip()
+            }
+            refreshVisibleCells(for: rowsToRefresh)
+        }
+    }
+
     public func setTempoConfig(_ config: TempoAdaptationConfig) {
         guard tempoConfig != config else { return }
         tempoConfig = config

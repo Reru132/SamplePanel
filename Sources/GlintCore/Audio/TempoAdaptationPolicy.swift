@@ -152,6 +152,9 @@ public enum TempoAdaptationPolicy {
             sourceKind = effectiveMeta?.bpmSource ?? .none
             sourceConf = effectiveMeta?.bpmConfidence ?? (sourceKind == .embedded || sourceKind == .midi ? 1.0 : 0.0)
         } else {
+            if effectiveMeta?.bpmSource == .user {
+                return .ineligible(.missingBPM)
+            }
             let fnInfo = filenameInfo()
             if let fnBPM = fnInfo.bpm, fnBPM.isFinite, fnBPM > 0 {
                 sourceBPM = fnBPM
@@ -163,7 +166,7 @@ public enum TempoAdaptationPolicy {
         }
 
         switch sourceKind {
-        case .embedded, .midi:
+        case .embedded, .midi, .user:
             break
         case .filename:
             guard sourceConf >= TempoAdaptationConfig.minFilenameBPMConfidence else {
@@ -177,9 +180,10 @@ public enum TempoAdaptationPolicy {
             return .ineligible(.lowConfidenceBPM)
         }
 
-        // Embedded BPM tags already establish loop eligibility without parsing the filename.
+        // Embedded and explicit user BPM assertions already establish tempo-bearing material
+        // without requiring a filename loop marker. Users can choose Unknown for non-tempo material.
         let hasLoopMarker: Bool
-        if effectiveMeta?.bpmSource == .embedded {
+        if effectiveMeta?.bpmSource == .embedded || effectiveMeta?.bpmSource == .user {
             hasLoopMarker = true
         } else {
             let fnInfo = filenameInfo()

@@ -223,6 +223,31 @@ struct AudioPlaybackPCMTests {
             try await waitFor { engine.snapshot.tempoState == .adapted(sourceBPM: 120, targetBPM: 150, rate: 1.25) && engine.isPlaying }
         }
     }
+    @Test("User BPM corrections re-evaluate the active voice")
+    func userBPMCorrectionReevaluatesActiveVoice() async throws {
+        try await fixture { dir in
+            let url = dir.appendingPathComponent("Unknown.wav")
+            let entry = try write(url, rate: 48_000, frames: 144_000, smooth: true)
+            let engine = AudioPreviewEngine(manualSampleRate: 48_000)
+            defer { engine.stopPlayback() }
+            engine.volume = 1
+            engine.tempoConfig = .init(isEnabled: true, targetBPM: 150)
+            let original = FileMetadataRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime, duration: 3)
+            engine.preview(entry: entry, autoPlay: true, metadata: original)
+            try await waitFor { engine.isPlaying && engine.cachedPCMCount == 1 }
+
+            let corrected = FileMetadataRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                                               duration: 3, bpm: 120, bpmSource: .user, bpmConfidence: 1)
+            engine.updateActiveMetadata(corrected)
+            try await waitFor { engine.snapshot.tempoState == .adapted(sourceBPM: 120, targetBPM: 150, rate: 1.25) && engine.isPlaying }
+
+            let cleared = FileMetadataRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                                             duration: 3, bpmSource: .user)
+            engine.updateActiveMetadata(cleared)
+            try await waitFor { engine.snapshot.tempoState == .ineligible(.missingBPM) && engine.isPlaying }
+        }
+    }
+
     @Test("Bounded rolling playback crosses 180 seconds, wraps, and stops at the next true EOF")
     func longPCM() async throws {
         try await fixture { dir in

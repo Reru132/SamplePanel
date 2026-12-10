@@ -39,7 +39,7 @@ private final class DynamicBadgeLabel: NSTextField {
 /// Clearly distinguishes embedded metadata, MIDI metadata, filename-extracted info, DSP-analyzed estimates,
 /// confidence/conflict details, BPM adaptation state, and separates single-note pitch (`RootNote`) from `MusicalKey`.
 @MainActor
-public final class MetadataInspectorViewController: NSViewController {
+public final class MetadataInspectorViewController: NSViewController, NSTextFieldDelegate {
     private struct RowSpec {
         let label: String
         let value: String
@@ -63,9 +63,26 @@ public final class MetadataInspectorViewController: NSViewController {
     public var onRequestFindSimilar: ((FileEntry) -> Void)?
     public var onRequestAnalyzeNow: ((FileEntry) -> Void)?
     public var onRequestRevealInFinder: ((FileEntry) -> Void)?
+    public var onSaveUserMetadataOverride: ((FileEntry, UserMetadataOverride?, FileMetadataRecord?) -> Void)?
 
     private let contentStack = NSStackView()
     private var isAnalyzingNow = false
+    public private(set) var correctionMutationVersion = 0
+    private var isEditingCorrections = false
+    private var correctionErrorMessage: String?
+
+    private enum CorrectionMode: Int {
+        case automatic = 0
+        case set = 1
+        case unknown = 2
+    }
+
+    private lazy var bpmModePopup = makeCorrectionModePopup()
+    private lazy var keyModePopup = makeCorrectionModePopup()
+    private lazy var rootModePopup = makeCorrectionModePopup()
+    private lazy var bpmCorrectionField = makeCorrectionField(placeholder: "128")
+    private lazy var keyCorrectionField = makeCorrectionField(placeholder: "Am")
+    private lazy var rootCorrectionField = makeCorrectionField(placeholder: "C1")
 
     public init(
         entry: FileEntry,
@@ -94,6 +111,24 @@ public final class MetadataInspectorViewController: NSViewController {
         if isViewLoaded { rebuildContent() }
     }
 
+    public func markCorrectionSaveStarted() {
+        correctionMutationVersion += 1
+    }
+
+    public func applySavedMetadata(_ metadata: FileMetadataRecord?) {
+        correctionMutationVersion += 1
+        self.metadata = metadata
+        self.isEditingCorrections = false
+        self.correctionErrorMessage = nil
+        if isViewLoaded { rebuildContent() }
+    }
+
+    public func showCorrectionSaveError(_ message: String) {
+        self.isEditingCorrections = true
+        self.correctionErrorMessage = message
+        if isViewLoaded { rebuildContent() }
+    }
+
     public override func loadView() {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 326, height: 290))
         root.translatesAutoresizingMaskIntoConstraints = false
@@ -119,6 +154,8 @@ public final class MetadataInspectorViewController: NSViewController {
                     label: "BPM", value: "\(TempoAdaptationConfig.formatBPM(bpm)) BPM",
                     badge: formatSourceBadge(source: metadata?.bpmSource ?? .none, confidence: metadata?.bpmConfidence)
                 ))
+            } else if metadata?.bpmSource == .user {
+                rows.append(RowSpec(label: "BPM", value: "Unknown", badge: "User", dimmed: true))
             } else {
                 rows.append(RowSpec(label: "BPM", value: musicalUnsetLabel(), dimmed: true))
             }
@@ -130,6 +167,8 @@ public final class MetadataInspectorViewController: NSViewController {
                     label: "Key (Tonality)", value: "\(key.displayName) (\(key.longDisplayName))",
                     badge: formatSourceBadge(source: metadata?.keySource ?? .none, confidence: metadata?.keyConfidence)
                 ))
+            } else if metadata?.keySource == .user {
+                rows.append(RowSpec(label: "Key (Tonality)", value: "Unknown", badge: "User", dimmed: true))
             } else {
                 rows.append(RowSpec(label: "Key (Tonality)", value: musicalUnsetLabel(), dimmed: true))
             }
@@ -138,6 +177,8 @@ public final class MetadataInspectorViewController: NSViewController {
                     label: "Root Pitch (Note)", value: root.displayName,
                     badge: formatSourceBadge(source: metadata?.rootNoteSource ?? .none, confidence: metadata?.rootNoteConfidence)
                 ))
+            } else if metadata?.rootNoteSource == .user {
+                rows.append(RowSpec(label: "Root Pitch (Note)", value: "Unknown", badge: "User", dimmed: true))
             }
             if let ts = metadata?.timeSignature, !ts.isEmpty {
                 rows.append(RowSpec(label: "Time Signature", value: ts))
@@ -225,6 +266,12 @@ public final class MetadataInspectorViewController: NSViewController {
                 contentStack.addArrangedSubview(hdr)
             }
             for row in section.rows { addRow(row) }
+            if section.title == "Musical" { addCorrectionDisclosureRow() }
+        }
+
+        if isEditingCorrections {
+            addSeparator()
+            addCorrectionEditor()
         }
 
         // Actions
@@ -270,6 +317,275 @@ public final class MetadataInspectorViewController: NSViewController {
             self.onRequestRevealInFinder?(self.entry)
         })
         addFullWidth(actionRow)
+
+        view.layoutSubtreeIfNeeded()
+        let contentSize = contentStack.fittingSize
+        preferredContentSize = NSSize(width: 326, height: max(290, ceil(contentSize.height) + 24))
+    }
+
+    private func addCorrectionDisclosureRow() {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 6
+        row.alignment = .centerY
+
+        let label = NSTextField(labelWithString: "Corrections")
+        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        row.addArrangedSubview(label)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(spacer)
+
+        let button = FirstMouseButton()
+        button.title = isEditingCorrections ? "Close" : "Correct"
+        button.bezelStyle = .inline
+        button.controlSize = .small
+        button.font = .systemFont(ofSize: 10.5, weight: .medium)
+        button.setAccessibilityLabel(isEditingCorrections ? "Close metadata correction editor" : "Correct BPM, key, or root pitch")
+        button.onClick = { [weak self] in
+            guard let self else { return }
+            self.isEditingCorrections.toggle()
+            self.correctionErrorMessage = nil
+            if self.isEditingCorrections { self.seedCorrectionEditor() }
+            self.rebuildContent()
+        }
+        row.addArrangedSubview(button)
+        addFullWidth(row)
+    }
+
+    private func makeCorrectionModePopup() -> NSPopUpButton {
+        let popup = FirstMousePopUpButton(frame: .zero, pullsDown: false)
+        popup.addItems(withTitles: ["Auto", "Set", "Unknown"])
+        popup.controlSize = .small
+        popup.font = .systemFont(ofSize: 10.5)
+        popup.target = self
+        popup.action = #selector(correctionModeDidChange(_:))
+        popup.widthAnchor.constraint(equalToConstant: 82).isActive = true
+        popup.setAccessibilityLabel("Correction mode")
+        return popup
+    }
+
+    private func makeCorrectionField(placeholder: String) -> NSTextField {
+        let field = FirstMouseTextField(frame: .zero)
+        field.placeholderString = placeholder
+        field.controlSize = .small
+        field.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        field.widthAnchor.constraint(equalToConstant: 92).isActive = true
+        field.delegate = self
+        return field
+    }
+
+    private func correctionMode<Value>(for value: MetadataOverrideValue<Value>) -> CorrectionMode {
+        switch value {
+        case .automatic: return .automatic
+        case .set: return .set
+        case .cleared: return .unknown
+        }
+    }
+
+    private func inferredUserOverride() -> UserMetadataOverride {
+        let bpm: MetadataOverrideValue<Double>
+        if metadata?.bpmSource == .user {
+            bpm = metadata?.bpm.map { .set($0) } ?? .cleared
+        } else {
+            bpm = .automatic
+        }
+        let key: MetadataOverrideValue<MusicalKey>
+        if metadata?.keySource == .user {
+            key = metadata?.musicalKey.map { .set($0) } ?? .cleared
+        } else {
+            key = .automatic
+        }
+        let root: MetadataOverrideValue<RootNote>
+        if metadata?.rootNoteSource == .user {
+            root = metadata?.rootNote.map { .set($0) } ?? .cleared
+        } else {
+            root = .automatic
+        }
+        return UserMetadataOverride(bpm: bpm, key: key, rootNote: root)
+    }
+
+    private func select(_ mode: CorrectionMode, in popup: NSPopUpButton) {
+        popup.selectItem(at: mode.rawValue)
+    }
+
+    private func seedCorrectionEditor() {
+        let override = inferredUserOverride()
+        bpmModePopup.setAccessibilityLabel("BPM correction mode")
+        keyModePopup.setAccessibilityLabel("Key correction mode")
+        rootModePopup.setAccessibilityLabel("Root pitch correction mode")
+        bpmCorrectionField.setAccessibilityLabel("Corrected BPM")
+        keyCorrectionField.setAccessibilityLabel("Corrected key")
+        rootCorrectionField.setAccessibilityLabel("Corrected root pitch")
+        select(correctionMode(for: override.bpm), in: bpmModePopup)
+        select(correctionMode(for: override.key), in: keyModePopup)
+        select(correctionMode(for: override.rootNote), in: rootModePopup)
+        bpmCorrectionField.stringValue = metadata?.bpm.map(TempoAdaptationConfig.formatBPM) ?? ""
+        keyCorrectionField.stringValue = metadata?.musicalKey?.displayName ?? ""
+        rootCorrectionField.stringValue = metadata?.rootNote?.displayName ?? ""
+        updateCorrectionFieldStates()
+    }
+
+    @objc private func correctionModeDidChange(_ sender: NSPopUpButton) {
+        updateCorrectionFieldStates()
+    }
+
+    private func selectedMode(_ popup: NSPopUpButton) -> CorrectionMode {
+        CorrectionMode(rawValue: popup.indexOfSelectedItem) ?? .automatic
+    }
+
+    private func updateCorrectionFieldStates() {
+        bpmCorrectionField.isEnabled = selectedMode(bpmModePopup) == .set
+        keyCorrectionField.isEnabled = selectedMode(keyModePopup) == .set
+        rootCorrectionField.isEnabled = selectedMode(rootModePopup) == .set
+    }
+
+    public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard isEditingCorrections,
+              control === bpmCorrectionField || control === keyCorrectionField || control === rootCorrectionField else { return false }
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            saveCorrections()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            isEditingCorrections = false
+            correctionErrorMessage = nil
+            rebuildContent()
+            return true
+        }
+        return false
+    }
+
+    private func addCorrectionEditor() {
+        let hdr = NSTextField(labelWithString: "USER CORRECTIONS")
+        hdr.font = .systemFont(ofSize: 9.5, weight: .semibold)
+        hdr.textColor = .tertiaryLabelColor
+        contentStack.addArrangedSubview(hdr)
+
+        addCorrectionRow(label: "BPM", popup: bpmModePopup, field: bpmCorrectionField)
+        addCorrectionRow(label: "Key", popup: keyModePopup, field: keyCorrectionField)
+        addCorrectionRow(label: "Root", popup: rootModePopup, field: rootCorrectionField)
+
+        let hint = NSTextField(wrappingLabelWithString: "Auto keeps embedded, filename, MIDI, or analyzed metadata. Unknown suppresses an incorrect value until the field is returned to Auto.")
+        hint.font = .systemFont(ofSize: 9.5)
+        hint.textColor = .tertiaryLabelColor
+        hint.maximumNumberOfLines = 2
+        addFullWidth(hint)
+
+        if let correctionErrorMessage {
+            let error = NSTextField(wrappingLabelWithString: correctionErrorMessage)
+            error.font = .systemFont(ofSize: 10, weight: .medium)
+            error.textColor = .systemRed
+            error.maximumNumberOfLines = 2
+            addFullWidth(error)
+        }
+
+        func button(_ title: String, action: @escaping () -> Void) -> FirstMouseButton {
+            let btn = FirstMouseButton()
+            btn.title = title
+            btn.bezelStyle = .rounded
+            btn.controlSize = .small
+            btn.onClick = action
+            return btn
+        }
+        let buttons = NSStackView()
+        buttons.orientation = .horizontal
+        buttons.spacing = 6
+        buttons.addArrangedSubview(button("Save") { [weak self] in self?.saveCorrections() })
+        buttons.addArrangedSubview(button("All Auto") { [weak self] in self?.selectAllCorrectionModesAutomatic() })
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        buttons.addArrangedSubview(spacer)
+        buttons.addArrangedSubview(button("Cancel") { [weak self] in
+            guard let self else { return }
+            self.isEditingCorrections = false
+            self.correctionErrorMessage = nil
+            self.rebuildContent()
+        })
+        addFullWidth(buttons)
+    }
+
+    private func addCorrectionRow(label: String, popup: NSPopUpButton, field: NSTextField) {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.spacing = 6
+        row.alignment = .centerY
+        let labelView = NSTextField(labelWithString: label)
+        labelView.font = .systemFont(ofSize: 11, weight: .medium)
+        labelView.textColor = .secondaryLabelColor
+        labelView.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        row.addArrangedSubview(labelView)
+        row.addArrangedSubview(popup)
+        row.addArrangedSubview(field)
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(spacer)
+        addFullWidth(row)
+    }
+
+    private func parseCorrectionBPM() -> Double? {
+        let cleaned = bpmCorrectionField.stringValue
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "bpm", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Double(cleaned), value.isFinite, (30.0...300.0).contains(value) else { return nil }
+        return value
+    }
+
+    private func saveCorrections() {
+        var override = UserMetadataOverride()
+        var error: String?
+
+        switch selectedMode(bpmModePopup) {
+        case .automatic: override.bpm = .automatic
+        case .unknown: override.bpm = .cleared
+        case .set:
+            if let bpm = parseCorrectionBPM() {
+                override.bpm = .set(bpm)
+            } else {
+                error = "BPM must be a number from 30 to 300."
+            }
+        }
+
+        switch selectedMode(keyModePopup) {
+        case .automatic: override.key = .automatic
+        case .unknown: override.key = .cleared
+        case .set:
+            if let key = MusicalKey(parsing: keyCorrectionField.stringValue) {
+                override.key = .set(key)
+            } else if error == nil {
+                error = "Key examples: Am, F#, C minor, or 8A."
+            }
+        }
+
+        switch selectedMode(rootModePopup) {
+        case .automatic: override.rootNote = .automatic
+        case .unknown: override.rootNote = .cleared
+        case .set:
+            if let root = RootNote(parsing: rootCorrectionField.stringValue) {
+                override.rootNote = .set(root)
+            } else if error == nil {
+                error = "Root pitch examples: C, C#1, or A2."
+            }
+        }
+
+        guard error == nil else {
+            correctionErrorMessage = error
+            rebuildContent()
+            return
+        }
+        correctionErrorMessage = nil
+        onSaveUserMetadataOverride?(entry, override.isEmpty ? nil : override, metadata)
+    }
+
+    private func selectAllCorrectionModesAutomatic() {
+        select(.automatic, in: bpmModePopup)
+        select(.automatic, in: keyModePopup)
+        select(.automatic, in: rootModePopup)
+        correctionErrorMessage = nil
+        updateCorrectionFieldStates()
     }
 
     private func addFullWidth(_ view: NSView) {

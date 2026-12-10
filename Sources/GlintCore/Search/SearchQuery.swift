@@ -81,10 +81,10 @@ public struct KeyFilter: Equatable, Hashable, Sendable {
         return (value.tonic == key.tonic && value.mode == key.mode) != isNegated
     }
 
-    internal var sqlPredicate: String {
+    internal func sqlPredicate(tonicColumn: String = "m.key_tonic", modeColumn: String = "m.key_mode") -> String {
         isNegated
-            ? "(m.key_tonic IS NULL OR m.key_mode IS NULL OR NOT (m.key_tonic = ? AND m.key_mode = ?))"
-            : "(m.key_tonic = ? AND m.key_mode = ?)"
+            ? "(\(tonicColumn) IS NULL OR \(modeColumn) IS NULL OR NOT (\(tonicColumn) = ? AND \(modeColumn) = ?))"
+            : "(\(tonicColumn) = ? AND \(modeColumn) = ?)"
     }
 }
 
@@ -104,13 +104,13 @@ public struct RootNoteFilter: Equatable, Hashable, Sendable {
         return matched != isNegated
     }
 
-    internal var sqlPredicate: String {
+    internal func sqlPredicate(pitchClassColumn: String = "m.root_note_pc", octaveColumn: String = "m.root_note_octave") -> String {
         if rootNote.octave != nil {
             return isNegated
-                ? "(m.root_note_pc IS NULL OR m.root_note_octave IS NULL OR NOT (m.root_note_pc = ? AND m.root_note_octave = ?))"
-                : "(m.root_note_pc = ? AND m.root_note_octave = ?)"
+                ? "(\(pitchClassColumn) IS NULL OR \(octaveColumn) IS NULL OR NOT (\(pitchClassColumn) = ? AND \(octaveColumn) = ?))"
+                : "(\(pitchClassColumn) = ? AND \(octaveColumn) = ?)"
         }
-        return isNegated ? "(m.root_note_pc IS NULL OR m.root_note_pc != ?)" : "(m.root_note_pc = ?)"
+        return isNegated ? "(\(pitchClassColumn) IS NULL OR \(pitchClassColumn) != ?)" : "(\(pitchClassColumn) = ?)"
     }
 }
 
@@ -534,6 +534,7 @@ public struct SearchQuery: Equatable, Sendable {
         @inline(__always)
         static func bpmSourceBonus(firstByte: UInt8) -> Double {
             switch firstByte {
+            case UInt8(ascii: "u"): return 4.0
             case UInt8(ascii: "f"): return 2.0
             case UInt8(ascii: "e"), UInt8(ascii: "m"): return 3.0
             default: return 0.0
@@ -543,6 +544,7 @@ public struct SearchQuery: Equatable, Sendable {
         @inline(__always)
         static func keySourceBonus(firstByte: UInt8) -> Double {
             switch firstByte {
+            case UInt8(ascii: "u"): return 5.0
             case UInt8(ascii: "f"): return 2.5
             case UInt8(ascii: "e"), UInt8(ascii: "m"): return 4.0
             default: return 0.0
@@ -666,12 +668,16 @@ public struct SearchQuery: Equatable, Sendable {
             for filter in bpmFilters where !filter.isNegated {
                 if let center = filter.constraint.targetCenter { score += max(0, 8.0 - abs(bpm - center) * 0.5) }
             }
-            if !bpmFilters.isEmpty && (bpmSource == .embedded || bpmSource == .midi || bpmSource == .filename) {
-                score += bpmSource == .filename ? 2.0 : 3.0
+            if !bpmFilters.isEmpty {
+                if bpmSource == .user { score += 4.0 }
+                else if bpmSource == .embedded || bpmSource == .midi { score += 3.0 }
+                else if bpmSource == .filename { score += 2.0 }
             }
         }
-        if !keyFilters.isEmpty && (keySource == .embedded || keySource == .midi || keySource == .filename) {
-            score += keySource == .filename ? 2.5 : 4.0
+        if !keyFilters.isEmpty {
+            if keySource == .user { score += 5.0 }
+            else if keySource == .embedded || keySource == .midi { score += 4.0 }
+            else if keySource == .filename { score += 2.5 }
         }
 
         switch category {

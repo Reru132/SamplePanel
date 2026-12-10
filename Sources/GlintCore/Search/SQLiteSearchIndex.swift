@@ -9,12 +9,14 @@ public enum SearchIndexError: Error, LocalizedError {
     case openFailed(String)
     case prepareFailed(String)
     case stepFailed(String)
+    case invalidInput(String)
 
     public var errorDescription: String? {
         switch self {
         case .openFailed(let msg): return "SQLite open failed: \(msg)"
         case .prepareFailed(let msg): return "SQLite prepare failed: \(msg)"
         case .stepFailed(let msg): return "SQLite step failed: \(msg)"
+        case .invalidInput(let msg): return "Invalid input: \(msg)"
         }
     }
 }
@@ -250,6 +252,7 @@ private struct SQLRow {
         case UInt8(ascii: "m"): return .midi
         case UInt8(ascii: "f"): return .filename
         case UInt8(ascii: "a"): return .analyzed
+        case UInt8(ascii: "u"): return .user
         default: return .none
         }
     }
@@ -280,8 +283,8 @@ private struct SQLRow {
 /// persistent audio metadata/BPM/key caches, Float16 acoustic embeddings, and D&D usage history.
 public actor SQLiteSearchIndex {
     /// Bump when the persisted search projection, cache schema or analysis output changes.
-    /// `file_usage` is user data and is not versioned with these derived tables.
-    public static let currentSchemaVersion: Int32 = 8
+    /// `file_usage` and `file_metadata_overrides` are user data and are not versioned with these derived tables.
+    public static let currentSchemaVersion: Int32 = 10
 
     private var db: OpaquePointer?
     private let databasePath: String
@@ -549,7 +552,20 @@ public actor SQLiteSearchIndex {
                 root_note_confidence REAL,
                 musical_analysis_status TEXT NOT NULL DEFAULT 'pending',
                 updated_at REAL NOT NULL DEFAULT 0,
-                midi_preview_bpm REAL
+                midi_preview_bpm REAL,
+                eff_bpm REAL,
+                eff_bpm_source TEXT NOT NULL DEFAULT 'none',
+                eff_bpm_confidence REAL,
+                eff_bpm_conflict_note TEXT,
+                eff_key_tonic INTEGER,
+                eff_key_mode TEXT,
+                eff_key_source TEXT NOT NULL DEFAULT 'none',
+                eff_key_confidence REAL,
+                eff_root_note_pc INTEGER,
+                eff_root_note_octave INTEGER,
+                eff_root_note_midi INTEGER,
+                eff_root_note_source TEXT NOT NULL DEFAULT 'none',
+                eff_root_note_confidence REAL
             );
             """,
             """
@@ -580,12 +596,29 @@ public actor SQLiteSearchIndex {
             );
             """,
             "CREATE INDEX IF NOT EXISTS idx_usage_last_used ON file_usage(last_used_at DESC);",
+            """
+            CREATE TABLE IF NOT EXISTS file_metadata_overrides (
+                path TEXT PRIMARY KEY,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                mtime REAL NOT NULL DEFAULT 0,
+                bpm_state INTEGER NOT NULL DEFAULT 0,
+                bpm REAL,
+                key_state INTEGER NOT NULL DEFAULT 0,
+                key_tonic INTEGER,
+                key_mode TEXT,
+                root_state INTEGER NOT NULL DEFAULT 0,
+                root_note_pc INTEGER,
+                root_note_octave INTEGER,
+                root_note_midi INTEGER,
+                updated_at REAL NOT NULL DEFAULT 0
+            );
+            """,
             "CREATE INDEX idx_files_progress ON files(library_id, category, mus_state, feat_state, meta_ok);",
             "CREATE INDEX idx_files_meta_pending ON files(library_id, id) WHERE category IN ('audio', 'midi', 'impulseResponse') AND meta_ok = 0;",
             "CREATE INDEX idx_files_audio_pending ON files(library_id, id) WHERE category IN ('audio', 'impulseResponse') AND (feat_state = 0 OR (category = 'audio' AND meta_ok = 1 AND mus_state = 0));",
-            "CREATE INDEX idx_meta_bpm ON file_metadata(bpm) WHERE bpm IS NOT NULL;",
-            "CREATE INDEX idx_meta_key ON file_metadata(key_tonic, key_mode) WHERE key_tonic IS NOT NULL AND key_mode IS NOT NULL;",
-            "CREATE INDEX idx_meta_root_note ON file_metadata(root_note_pc) WHERE root_note_pc IS NOT NULL;",
+            "CREATE INDEX idx_meta_bpm ON file_metadata(eff_bpm) WHERE eff_bpm IS NOT NULL;",
+            "CREATE INDEX idx_meta_key ON file_metadata(eff_key_tonic, eff_key_mode) WHERE eff_key_tonic IS NOT NULL AND eff_key_mode IS NOT NULL;",
+            "CREATE INDEX idx_meta_root_note ON file_metadata(eff_root_note_pc) WHERE eff_root_note_pc IS NOT NULL;",
             "CREATE INDEX idx_meta_duration ON file_metadata(duration) WHERE duration IS NOT NULL;"
         ]
         try withTransaction(db: db) {
@@ -976,7 +1009,7 @@ public actor SQLiteSearchIndex {
             }
         }
         for (column, filters) in [
-            ("m.bpm", query.bpmFilters),
+            (Self.effectiveBPMColumn, query.bpmFilters),
             ("m.duration", query.durationFilters),
             ("m.sample_rate", query.sampleRateFilters),
             ("m.bit_depth", query.bitDepthFilters)
@@ -988,11 +1021,11 @@ public actor SQLiteSearchIndex {
             }
         }
         for kf in query.keyFilters {
-            whereClauses.append(kf.sqlPredicate)
+            whereClauses.append(kf.sqlPredicate(tonicColumn: Self.effectiveKeyTonicColumn, modeColumn: Self.effectiveKeyModeColumn))
             bindActions.append { $0.int64(Int64(kf.key.tonic)); $0.text(kf.key.mode.rawValue) }
         }
         for rf in query.rootNoteFilters {
-            whereClauses.append(rf.sqlPredicate)
+            whereClauses.append(rf.sqlPredicate(pitchClassColumn: Self.effectiveRootPCColumn, octaveColumn: Self.effectiveRootOctaveColumn))
             bindActions.append { b in
                 b.int64(Int64(rf.rootNote.pitchClass))
                 if let oct = rf.rootNote.octave { b.int64(Int64(oct)) }
@@ -1002,8 +1035,8 @@ public actor SQLiteSearchIndex {
 
         let from = trigramTokens.isEmpty ? "files f" : "files_fts JOIN files f ON f.id = files_fts.rowid"
         let match = trigramTokens.isEmpty ? "" : "files_fts MATCH ? AND "
-        let bpmColumns = query.bpmFilters.isEmpty ? "NULL, NULL" : "m.bpm, m.bpm_source"
-        let keySource = query.keyFilters.isEmpty ? "NULL" : "m.key_source"
+        let bpmColumns = query.bpmFilters.isEmpty ? "NULL, NULL" : "\(Self.effectiveBPMColumn), \(Self.effectiveBPMSourceColumn)"
+        let keySource = query.keyFilters.isEmpty ? "NULL" : Self.effectiveKeySourceColumn
         let sql = """
         SELECT f.id, f.name, f.category, \(bpmColumns), \(keySource), f.path
         FROM \(from)
@@ -1218,11 +1251,14 @@ public actor SQLiteSearchIndex {
         bpm, bpm_source, bpm_confidence, bpm_conflict_note,
         key_tonic, key_mode, key_source, key_confidence,
         root_note_pc, root_note_octave, root_note_midi, root_note_source, root_note_confidence,
-        musical_analysis_status, updated_at, midi_preview_bpm
-    ) VALUES (\(placeholders(Int(metadataColumnCount) + 1)));
+        musical_analysis_status, updated_at, midi_preview_bpm,
+        eff_bpm, eff_bpm_source, eff_bpm_confidence, eff_bpm_conflict_note,
+        eff_key_tonic, eff_key_mode, eff_key_source, eff_key_confidence,
+        eff_root_note_pc, eff_root_note_octave, eff_root_note_midi, eff_root_note_source, eff_root_note_confidence
+    ) VALUES (\(placeholders(Int(metadataColumnCount + effectiveMetadataColumnCount) + 1)));
     """
 
-    private static func bindMetadataRecord(_ r: FileMetadataRecord, to stmt: OpaquePointer) {
+    private static func bindMetadataRecord(_ r: FileMetadataRecord, effective: FileMetadataRecord, to stmt: OpaquePointer) {
         var b = SQLBinder(stmt: stmt)
         b.text(r.path); b.int64(r.fileSize); b.double(r.mtime)
         b.double(r.duration); b.double(r.sampleRate); b.int(r.bitDepth); b.int(r.channels)
@@ -1234,43 +1270,84 @@ public actor SQLiteSearchIndex {
         b.int(r.rootNote?.pitchClass); b.int(r.rootNote?.octave); b.int(r.rootNote?.midiNote)
         b.text(r.rootNoteSource.rawValue); b.double(r.rootNoteConfidence)
         b.text(r.musicalAnalysisStatus.rawValue); b.double(r.updatedAt); b.double(r.midiPreviewBPM)
+        bindEffectiveMetadataColumns(effective, binder: &b)
+    }
+
+    private static func bindEffectiveMetadataColumns(_ r: FileMetadataRecord, binder b: inout SQLBinder) {
+        b.double(r.bpm); b.text(r.bpmSource.rawValue); b.double(r.bpmConfidence); b.text(r.bpmConflictNote)
+        b.int(r.musicalKey?.tonic); b.text(r.musicalKey?.mode.rawValue); b.text(r.keySource.rawValue); b.double(r.keyConfidence)
+        b.int(r.rootNote?.pitchClass); b.int(r.rootNote?.octave); b.int(r.rootNote?.midiNote)
+        b.text(r.rootNoteSource.rawValue); b.double(r.rootNoteConfidence)
+    }
+
+    private func effectiveMetadataApplyingOverride(to record: FileMetadataRecord) -> FileMetadataRecord {
+        if let row = userMetadataOverrideRow(forPath: record.path) {
+            return row.override.applying(to: record)
+        }
+        return record.removingUserMetadataOverrides()
+    }
+
+    private func updateEffectiveMetadataColumns(_ effective: FileMetadataRecord, path: String, db: OpaquePointer) throws {
+        let sql = """
+        UPDATE file_metadata SET
+            eff_bpm = ?, eff_bpm_source = ?, eff_bpm_confidence = ?, eff_bpm_conflict_note = ?,
+            eff_key_tonic = ?, eff_key_mode = ?, eff_key_source = ?, eff_key_confidence = ?,
+            eff_root_note_pc = ?, eff_root_note_octave = ?, eff_root_note_midi = ?, eff_root_note_source = ?, eff_root_note_confidence = ?
+        WHERE path = ?;
+        """
+        try withCachedStatement(sql) { stmt in
+            var b = SQLBinder(stmt: stmt)
+            Self.bindEffectiveMetadataColumns(effective, binder: &b)
+            b.text(path)
+            try Self.stepDone(stmt, db: db)
+        }
     }
 
     public func upsertMetadata(_ records: [FileMetadataRecord]) throws {
         guard let db, !records.isEmpty else { return }
-        let readMetaSQL = "SELECT \(Self.metadataColumnsOnly) FROM file_metadata m WHERE m.path = ? LIMIT 1;"
+        try Self.withTransaction(db: db) {
+            try upsertMetadataRecords(records, db: db)
+        }
+    }
+
+    private func upsertMetadataRecords(_ records: [FileMetadataRecord], db: OpaquePointer) throws {
+        let readMetaSQL = "SELECT \(Self.rawMetadataColumnsOnly) FROM file_metadata m WHERE m.path = ? LIMIT 1;"
         var writtenPaths: [String] = []
         writtenPaths.reserveCapacity(records.count)
 
-        try Self.withTransaction(db: db) {
-            try withCachedStatement(readMetaSQL) { readStmt in
-                try withCachedStatement(Self.upsertMetadataSQL) { writeStmt in
-                    for incoming in records {
-                        if try hasConflictingFileSignature(path: incoming.path, fileSize: incoming.fileSize, mtime: incoming.mtime) {
-                            continue
-                        }
-                        sqlite3_reset(readStmt)
-                        var rb = SQLBinder(stmt: readStmt); rb.text(incoming.path)
-                        let existing: FileMetadataRecord?
-                        if sqlite3_step(readStmt) == SQLITE_ROW {
-                            var row = SQLRow(stmt: readStmt)
-                            existing = Self.decodeMetadata(&row, path: incoming.path)
-                        } else {
-                            existing = nil
-                        }
-                        let merged = AnalysisAuthority.mergeMetadata(incoming: incoming, existing: existing)
-                        sqlite3_reset(writeStmt)
-                        sqlite3_clear_bindings(writeStmt)
-                        Self.bindMetadataRecord(merged, to: writeStmt)
-                        try Self.stepDone(writeStmt, db: db)
-                        writtenPaths.append(incoming.path)
+        try withCachedStatement(readMetaSQL) { readStmt in
+            try withCachedStatement(Self.upsertMetadataSQL) { writeStmt in
+                for incoming in records {
+                    if try hasConflictingFileSignature(path: incoming.path, fileSize: incoming.fileSize, mtime: incoming.mtime) {
+                        continue
                     }
+                    sqlite3_reset(readStmt)
+                    var rb = SQLBinder(stmt: readStmt); rb.text(incoming.path)
+                    let existing: FileMetadataRecord?
+                    if sqlite3_step(readStmt) == SQLITE_ROW {
+                        var row = SQLRow(stmt: readStmt)
+                        existing = Self.decodeMetadata(&row, path: incoming.path)
+                    } else {
+                        existing = nil
+                    }
+                    let merged = AnalysisAuthority.mergeMetadata(incoming: incoming, existing: existing)
+                    let effective = effectiveMetadataApplyingOverride(to: merged)
+                    sqlite3_reset(writeStmt)
+                    sqlite3_clear_bindings(writeStmt)
+                    Self.bindMetadataRecord(merged, effective: effective, to: writeStmt)
+                    try Self.stepDone(writeStmt, db: db)
+                    try withCachedStatement("UPDATE file_metadata_overrides SET file_size = ?, mtime = ? WHERE path = ?;") { overrideStmt in
+                        var ob = SQLBinder(stmt: overrideStmt)
+                        ob.int64(incoming.fileSize); ob.double(incoming.mtime); ob.text(incoming.path)
+                        try Self.stepDone(overrideStmt, db: db)
+                    }
+                    writtenPaths.append(incoming.path)
                 }
             }
-            try refreshAnalysisFlags(paths: writtenPaths, db: db)
-            if records.count >= 256 {
-                try Self.execSQL("ANALYZE file_metadata;", db: db)
-            }
+        }
+        try refreshAnalysisFlags(paths: writtenPaths, db: db)
+        if records.count >= 256 {
+            try Self.execSQL("ANALYZE file_metadata;", db: db)
         }
     }
 
@@ -1295,12 +1372,15 @@ public actor SQLiteSearchIndex {
 
     private func writeMusicalAnalyses(_ records: [MusicalAnalysisCommitRecord], db: OpaquePointer) throws {
         guard !records.isEmpty else { return }
-        let readMetaSQL = "SELECT \(Self.metadataColumnsOnly) FROM file_metadata m WHERE m.path = ? LIMIT 1;"
+        let readMetaSQL = "SELECT \(Self.rawMetadataColumnsOnly) FROM file_metadata m WHERE m.path = ? LIMIT 1;"
         let updateSQL = """
         UPDATE file_metadata SET
             bpm = ?, bpm_source = ?, bpm_confidence = ?, bpm_conflict_note = ?,
             key_tonic = ?, key_mode = ?, key_source = ?, key_confidence = ?,
             root_note_pc = ?, root_note_octave = ?, root_note_midi = ?, root_note_source = ?, root_note_confidence = ?,
+            eff_bpm = ?, eff_bpm_source = ?, eff_bpm_confidence = ?, eff_bpm_conflict_note = ?,
+            eff_key_tonic = ?, eff_key_mode = ?, eff_key_source = ?, eff_key_confidence = ?,
+            eff_root_note_pc = ?, eff_root_note_octave = ?, eff_root_note_midi = ?, eff_root_note_source = ?, eff_root_note_confidence = ?,
             musical_analysis_status = ?, updated_at = ?
         WHERE path = ?;
         """
@@ -1321,6 +1401,7 @@ public actor SQLiteSearchIndex {
                     wb.int(merged.musicalKey?.tonic); wb.text(merged.musicalKey?.mode.rawValue); wb.text(merged.keySource.rawValue); wb.double(merged.keyConfidence)
                     wb.int(merged.rootNote?.pitchClass); wb.int(merged.rootNote?.octave); wb.int(merged.rootNote?.midiNote)
                     wb.text(merged.rootNoteSource.rawValue); wb.double(merged.rootNoteConfidence)
+                    Self.bindEffectiveMetadataColumns(effectiveMetadataApplyingOverride(to: merged), binder: &wb)
                     wb.text(merged.musicalAnalysisStatus.rawValue); wb.double(merged.updatedAt)
                     wb.text(stdPath)
                     try Self.stepDone(writeStmt, db: db)
@@ -1332,12 +1413,16 @@ public actor SQLiteSearchIndex {
     public func metadata(forPath path: String) -> FileMetadataRecord? {
         guard db != nil else { return nil }
         let std = (path as NSString).standardizingPath
-        return try? withCachedStatement("SELECT \(Self.metadataColumnsOnly) FROM file_metadata m WHERE m.path = ? LIMIT 1;") { stmt in
+        let queried: FileMetadataRecord? = try? withCachedStatement("SELECT \(Self.metadataColumnsOnly) FROM file_metadata m WHERE m.path = ? LIMIT 1;") { stmt -> FileMetadataRecord? in
             var b = SQLBinder(stmt: stmt); b.text(std)
             guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
             var r = SQLRow(stmt: stmt)
             return Self.decodeMetadata(&r, path: std)
         }
+        if let queried { return queried }
+        guard let row = userMetadataOverrideRow(forPath: std) else { return nil }
+        let base = FileMetadataRecord(path: std, fileSize: row.fileSize, mtime: row.mtime, updatedAt: row.override.updatedAt)
+        return row.override.applying(to: base)
     }
 
     private func fetchChunkedMap<Key, Value>(
@@ -1363,17 +1448,232 @@ public actor SQLiteSearchIndex {
     }
 
     public func metadataByPaths(_ paths: [String]) -> [String: FileMetadataRecord] {
-        fetchChunkedMap(
+        var result = fetchChunkedMap(
             keys: paths,
             buildSQL: { "SELECT m.path, \(Self.metadataColumnsOnly) FROM file_metadata m WHERE m.path IN (\($0));" },
             bindKey: { $0.text($1) },
             decodeRow: { r in r.text().flatMap { p in Self.decodeMetadata(&r, path: p).map { (p, $0) } } }
         )
+        for path in paths {
+            let std = (path as NSString).standardizingPath
+            guard result[std] == nil, let row = userMetadataOverrideRow(forPath: std) else { continue }
+            let base = FileMetadataRecord(path: std, fileSize: row.fileSize, mtime: row.mtime, updatedAt: row.override.updatedAt)
+            result[std] = row.override.applying(to: base)
+        }
+        return result
+    }
+
+    // MARK: - User-Owned Musical Metadata Overrides
+
+    private static func overrideState<Value>(_ value: MetadataOverrideValue<Value>) -> Int32 {
+        switch value {
+        case .automatic: return 0
+        case .cleared: return 1
+        case .set: return 2
+        }
+    }
+
+    private static func bpmOverride(state: Int32, value: Double?) -> MetadataOverrideValue<Double> {
+        switch state {
+        case 1: return .cleared
+        case 2: return value.map { .set($0) } ?? .automatic
+        default: return .automatic
+        }
+    }
+
+    private static func keyOverride(state: Int32, tonic: Int?, mode: MusicalMode?) -> MetadataOverrideValue<MusicalKey> {
+        switch state {
+        case 1: return .cleared
+        case 2:
+            guard let tonic, let mode else { return .automatic }
+            return .set(MusicalKey(tonic: tonic, mode: mode))
+        default: return .automatic
+        }
+    }
+
+    private static func rootOverride(state: Int32, pitchClass: Int?, octave: Int?, midiNote: Int?) -> MetadataOverrideValue<RootNote> {
+        switch state {
+        case 1: return .cleared
+        case 2:
+            guard let pitchClass else { return .automatic }
+            return .set(RootNote(pitchClass: pitchClass, octave: octave, midiNote: midiNote))
+        default: return .automatic
+        }
+    }
+
+    private struct UserMetadataOverrideRow {
+        let override: UserMetadataOverride
+        let fileSize: Int64
+        let mtime: TimeInterval
+    }
+
+    private static func decodeUserMetadataOverride(_ r: inout SQLRow) -> UserMetadataOverrideRow {
+        let fileSize = r.int64()
+        let mtime = r.double()
+        let bpmState = r.int32()
+        let bpmValue = r.optDouble()
+        let keyState = r.int32()
+        let keyTonic = r.optInt()
+        let keyMode = r.musicalMode()
+        let rootState = r.int32()
+        let rootPC = r.optInt()
+        let rootOctave = r.optInt()
+        let rootMIDI = r.optInt()
+        let updatedAt = r.double()
+        return UserMetadataOverrideRow(
+            override: UserMetadataOverride(
+                bpm: bpmOverride(state: bpmState, value: bpmValue),
+                key: keyOverride(state: keyState, tonic: keyTonic, mode: keyMode),
+                rootNote: rootOverride(state: rootState, pitchClass: rootPC, octave: rootOctave, midiNote: rootMIDI),
+                updatedAt: updatedAt
+            ),
+            fileSize: fileSize,
+            mtime: mtime
+        )
+    }
+
+    private func userMetadataOverrideRow(forPath path: String) -> UserMetadataOverrideRow? {
+        guard db != nil else { return nil }
+        let std = (path as NSString).standardizingPath
+        let sql = """
+        SELECT file_size, mtime, bpm_state, bpm, key_state, key_tonic, key_mode,
+               root_state, root_note_pc, root_note_octave, root_note_midi, updated_at
+        FROM file_metadata_overrides WHERE path = ? LIMIT 1;
+        """
+        return try? withCachedStatement(sql) { stmt in
+            var b = SQLBinder(stmt: stmt); b.text(std)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            var r = SQLRow(stmt: stmt)
+            let row = Self.decodeUserMetadataOverride(&r)
+            return row.override.isEmpty ? nil : row
+        }
+    }
+
+    public func userMetadataOverride(forPath path: String) -> UserMetadataOverride? {
+        userMetadataOverrideRow(forPath: path)?.override
+    }
+
+    func rawMetadata(forPath path: String) -> FileMetadataRecord? {
+        guard db != nil else { return nil }
+        let std = (path as NSString).standardizingPath
+        return try? withCachedStatement("SELECT \(Self.rawMetadataColumnsOnly) FROM file_metadata m WHERE m.path = ? LIMIT 1;") { stmt in
+            var b = SQLBinder(stmt: stmt); b.text(std)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            var r = SQLRow(stmt: stmt)
+            return Self.decodeMetadata(&r, path: std)
+        }
+    }
+
+    /// Writes user-owned corrections without contaminating the reproducible automatic metadata row.
+    /// If no current automatic row exists (notably for unregistered folders), `baseMetadata` is stored
+    /// first so subsequent folder/search hydration can apply the overlay consistently.
+    @discardableResult
+    public func setUserMetadataOverride(
+        _ override: UserMetadataOverride?,
+        for entry: FileEntry,
+        baseMetadata: FileMetadataRecord? = nil
+    ) throws -> FileMetadataRecord? {
+        guard let db else { return nil }
+        if let override {
+            if case .set(let bpm) = override.bpm {
+                guard bpm.isFinite, bpm >= 30.0, bpm <= 300.0 else {
+                    throw SearchIndexError.invalidInput("user BPM correction must be finite and in [30, 300]")
+                }
+            }
+            if case .set(let root) = override.rootNote {
+                if let midi = root.midiNote {
+                    guard (0...127).contains(midi) else {
+                        throw SearchIndexError.invalidInput("user root-note MIDI value must be in [0, 127]")
+                    }
+                    let expectedOctave = (midi / 12) - 1
+                    guard root.octave == expectedOctave, midi == (expectedOctave + 1) * 12 + root.pitchClass else {
+                        throw SearchIndexError.invalidInput("user root-note octave and MIDI value are inconsistent")
+                    }
+                }
+            }
+            guard override.updatedAt.isFinite else {
+                throw SearchIndexError.invalidInput("override timestamp must be finite")
+            }
+        }
+        let std = (entry.path as NSString).standardizingPath
+        let upsertSQL = """
+        INSERT OR REPLACE INTO file_metadata_overrides (
+            path, file_size, mtime,
+            bpm_state, bpm,
+            key_state, key_tonic, key_mode,
+            root_state, root_note_pc, root_note_octave, root_note_midi,
+            updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+
+        try Self.withTransaction(db: db) {
+            if let override, !override.isEmpty {
+                try withCachedStatement(upsertSQL) { stmt in
+                    var b = SQLBinder(stmt: stmt)
+                    b.text(std); b.int64(entry.fileSize); b.double(entry.modificationTime)
+                    b.int32(Self.overrideState(override.bpm))
+                    if case .set(let value) = override.bpm { b.double(value) } else { b.double(nil) }
+                    b.int32(Self.overrideState(override.key))
+                    if case .set(let key) = override.key {
+                        b.int(key.tonic); b.text(key.mode.rawValue)
+                    } else {
+                        b.int(nil); b.text(nil)
+                    }
+                    b.int32(Self.overrideState(override.rootNote))
+                    if case .set(let root) = override.rootNote {
+                        b.int(root.pitchClass); b.int(root.octave); b.int(root.midiNote)
+                    } else {
+                        b.int(nil); b.int(nil); b.int(nil)
+                    }
+                    b.double(override.updatedAt)
+                    try Self.stepDone(stmt, db: db)
+                }
+            } else {
+                try withCachedStatement("DELETE FROM file_metadata_overrides WHERE path = ?;") { stmt in
+                    var b = SQLBinder(stmt: stmt); b.text(std)
+                    try Self.stepDone(stmt, db: db)
+                }
+            }
+
+            let existing = rawMetadata(forPath: std)
+            var effectiveAlreadyWritten = false
+            if let override, !override.isEmpty, let baseMetadata {
+                var base = baseMetadata.removingUserMetadataOverrides()
+                base.path = std
+                base.fileSize = entry.fileSize
+                base.mtime = entry.modificationTime
+                let needsBase = existing == nil || !AnalysisAuthority.signaturesMatch(
+                    existing?.fileSize ?? -1, existing?.mtime ?? -1, entry.fileSize, entry.modificationTime
+                )
+                if needsBase {
+                    try upsertMetadataRecords([base], db: db)
+                    effectiveAlreadyWritten = true
+                }
+            }
+            if !effectiveAlreadyWritten, let existing {
+                let effective: FileMetadataRecord
+                if let override, !override.isEmpty {
+                    effective = override.applying(to: existing)
+                } else {
+                    effective = existing.removingUserMetadataOverrides()
+                }
+                try updateEffectiveMetadataColumns(effective, path: std, db: db)
+            }
+        }
+
+        return metadata(forPath: std)
     }
 
     // MARK: - Pending Background Work Queries (Backed by Partial Queue Indexes)
 
     private static let fileMetadataJoin = """
+    LEFT JOIN file_metadata m ON m.path = f.path AND m.file_size = f.file_size
+        AND abs(m.mtime - f.mtime) < 0.001
+    """
+
+    // Background analysis consumes reproducible automatic metadata only; user overlays are applied
+    // again when the committed results are read by folder/search/inspector projections.
+    private static let rawFileMetadataJoin = """
     LEFT JOIN file_metadata m ON m.path = f.path AND m.file_size = f.file_size
         AND abs(m.mtime - f.mtime) < 0.001
     """
@@ -1420,9 +1720,9 @@ public actor SQLiteSearchIndex {
             sql = """
             SELECT f.library_id, f.library_name, f.path, f.name, f.parent_path,
                    f.display_parent_path, f.category, f.file_size, f.mtime, f.id,
-                   \(Self.metadataColumnsOnly), (\(needsEmbExpr)), (\(needsMusExpr))
+                   \(Self.rawMetadataColumnsOnly), (\(needsEmbExpr)), (\(needsMusExpr))
             FROM files f
-            \(Self.fileMetadataJoin)
+            \(Self.rawFileMetadataJoin)
             WHERE f.library_id IN (\(ph)) AND f.id > ?
               AND f.category IN ('audio', 'impulseResponse')
               AND (f.feat_state = 0 OR (f.category = 'audio' AND f.meta_ok = 1 AND f.mus_state = 0))\(filterExtra)
@@ -1968,7 +2268,25 @@ public actor SQLiteSearchIndex {
     // MARK: - Sequential Column Projections & Decoders
 
     private static let metadataColumnCount: Int32 = 32
-    private static let metadataColumnsOnly = """
+
+    // Materialized read/search projection. Automatic columns remain reproducible evidence;
+    // these mirrored columns apply the user override overlay without a per-row override join.
+    private static let effectiveMetadataColumnCount: Int32 = 13
+    private static let effectiveBPMColumn = "m.eff_bpm"
+    private static let effectiveBPMSourceColumn = "m.eff_bpm_source"
+    private static let effectiveBPMConfidenceColumn = "m.eff_bpm_confidence"
+    private static let effectiveBPMConflictColumn = "m.eff_bpm_conflict_note"
+    private static let effectiveKeyTonicColumn = "m.eff_key_tonic"
+    private static let effectiveKeyModeColumn = "m.eff_key_mode"
+    private static let effectiveKeySourceColumn = "m.eff_key_source"
+    private static let effectiveKeyConfidenceColumn = "m.eff_key_confidence"
+    private static let effectiveRootPCColumn = "m.eff_root_note_pc"
+    private static let effectiveRootOctaveColumn = "m.eff_root_note_octave"
+    private static let effectiveRootMIDIColumn = "m.eff_root_note_midi"
+    private static let effectiveRootSourceColumn = "m.eff_root_note_source"
+    private static let effectiveRootConfidenceColumn = "m.eff_root_note_confidence"
+
+    private static let rawMetadataColumnsOnly = """
     m.file_size, m.mtime,
     m.duration, m.sample_rate, m.bit_depth, m.channels, m.format_label, m.bit_rate,
     m.note_count, m.track_count, m.time_signature,
@@ -1976,6 +2294,17 @@ public actor SQLiteSearchIndex {
     m.bpm, m.bpm_source, m.bpm_confidence, m.bpm_conflict_note,
     m.key_tonic, m.key_mode, m.key_source, m.key_confidence,
     m.root_note_pc, m.root_note_octave, m.root_note_midi, m.root_note_source, m.root_note_confidence,
+    m.musical_analysis_status, m.updated_at, m.midi_preview_bpm
+    """
+
+    private static let metadataColumnsOnly = """
+    m.file_size, m.mtime,
+    m.duration, m.sample_rate, m.bit_depth, m.channels, m.format_label, m.bit_rate,
+    m.note_count, m.track_count, m.time_signature,
+    m.title, m.artist, m.album, m.genre, m.comment,
+    \(effectiveBPMColumn), \(effectiveBPMSourceColumn), \(effectiveBPMConfidenceColumn), \(effectiveBPMConflictColumn),
+    \(effectiveKeyTonicColumn), \(effectiveKeyModeColumn), \(effectiveKeySourceColumn), \(effectiveKeyConfidenceColumn),
+    \(effectiveRootPCColumn), \(effectiveRootOctaveColumn), \(effectiveRootMIDIColumn), \(effectiveRootSourceColumn), \(effectiveRootConfidenceColumn),
     m.musical_analysis_status, m.updated_at, m.midi_preview_bpm
     """
 

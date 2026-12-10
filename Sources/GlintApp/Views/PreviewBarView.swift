@@ -735,8 +735,14 @@ public final class PreviewBarView: NSView {
     }
 
     public func updateActiveMetadata(_ record: FileMetadataRecord?) {
-        guard let record, let entry = activeEntry, record.matchesFile(entry), record != activeMetadata else { return }
-        activeMetadata = record
+        guard let entry = activeEntry else { return }
+        if let record {
+            guard record.matchesFile(entry), record != activeMetadata else { return }
+            activeMetadata = record
+        } else {
+            guard activeMetadata != nil else { return }
+            activeMetadata = nil
+        }
         refreshMetaLabel()
     }
 

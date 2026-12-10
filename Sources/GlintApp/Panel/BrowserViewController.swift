@@ -912,12 +912,44 @@ public final class BrowserViewController: NSViewController, NSTextFieldDelegate,
                 self.previewBar.updateActiveMetadata(updated)
             }
         }
+        vc.onSaveUserMetadataOverride = { [weak self, weak vc] target, override, baseMetadata in
+            guard let self else { return }
+            vc?.markCorrectionSaveStarted()
+            Task { @MainActor [weak self, weak vc] in
+                guard let self else { return }
+                do {
+                    let updated = try await self.libraryManager.searchIndex.setUserMetadataOverride(
+                        override,
+                        for: target,
+                        baseMetadata: baseMetadata ?? target.metadata
+                    )
+                    vc?.applySavedMetadata(updated)
+                    if let updated {
+                        self.fileListVC.updateMetadataInPlace([target.path: updated])
+                    } else {
+                        self.fileListVC.clearMetadataInPlace([target.path])
+                    }
+                    self.previewBar.updateActiveMetadata(updated)
+                    self.audioEngine.updateActiveMetadata(updated ?? FileMetadataRecord(
+                        path: target.path,
+                        fileSize: target.fileSize,
+                        mtime: target.modificationTime
+                    ))
+                    if self.navState.isSearchActive {
+                        self.reloadCurrentTarget(viewport: self.currentViewport)
+                    }
+                } catch {
+                    vc?.showCorrectionSaveError("Could not save the correction: \(error.localizedDescription)")
+                }
+            }
+        }
 
         self.inspectorPopoverVC = vc
         self.inspectorPopover = pop
         pop.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .maxY)
 
         // Hydrate full DB metadata, usage stats, and embedding status asynchronously (or fast-extract if unregistered)
+        let correctionVersionAtHydrationStart = vc.correctionMutationVersion
         Task { @MainActor [weak self, weak vc] in
             guard let self else { return }
             let meta = await self.hydrateMetadata(forPath: entry.path, entry: entry, priority: .userInitiated)
@@ -925,6 +957,7 @@ public final class BrowserViewController: NSViewController, NSTextFieldDelegate,
             let embStatus = entry.isPreviewableAudio
                 ? await self.libraryManager.searchIndex.embeddingStatus(forPath: entry.path)
                 : .notApplicable
+            guard vc?.correctionMutationVersion == correctionVersionAtHydrationStart else { return }
             vc?.update(metadata: meta, usage: usage, embeddingStatus: embStatus, analyzing: false)
             if let meta {
                 self.fileListVC.updateMetadataInPlace([entry.path: meta])

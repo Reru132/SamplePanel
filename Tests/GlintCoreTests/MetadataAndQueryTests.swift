@@ -127,7 +127,7 @@ struct MetadataAndQueryTests {
     }
 
     @Test("List tempo rendering is source-independent and does not change tempo metadata",
-          arguments: [MetadataSource.embedded, .filename, .midi, .analyzed])
+          arguments: [MetadataSource.embedded, .filename, .midi, .analyzed, .user])
     func compactTempoRendering(source: MetadataSource) {
         let metadata = FileMetadataRecord(path: "/Lib/Phrase.wav", bpm: 100.25, bpmSource: source, bpmConfidence: 0.92)
         #expect(metadata.compactBPMText == "100")
@@ -218,6 +218,223 @@ struct MetadataAndQueryTests {
         // Negated type & key filters
         let r8 = try await index.search(query: SearchQuery("bpm:128 -type:midi"), activeLibraryIDs: [libID])
         #expect(r8.map(\.name) == ["Kick Loop 128.wav"])
+    }
+
+    // MARK: - User Metadata Corrections
+
+    @Test("User BPM, Key, and Root corrections drive reads and search while automatic metadata stays reversible")
+    func userMetadataOverridesDriveEffectiveSearchAndRemainReversible() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libID = UUID()
+        let entry = FileEntry(path: "/Lib/Loops/Bass Loop.wav", displayParentPath: "Lib/Loops", libraryID: libID, libraryName: "Lib", fileSize: 200_000, modificationTime: 100)
+        let other = FileEntry(path: "/Lib/Loops/Other Loop.wav", displayParentPath: "Lib/Loops", libraryID: libID, libraryName: "Lib", fileSize: 100_000, modificationTime: 100)
+        try await index.syncLibrary(libraryID: libID, entries: [entry, other])
+        try await index.upsertMetadata([
+            FileMetadataRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                               duration: 4, bpm: 100, bpmSource: .analyzed, bpmConfidence: 0.7,
+                               musicalKey: MusicalKey(parsing: "Am"), keySource: .analyzed, keyConfidence: 0.7,
+                               rootNote: RootNote(midiNote: 36), rootNoteSource: .analyzed, musicalAnalysisStatus: .done),
+            FileMetadataRecord(path: other.path, fileSize: other.fileSize, mtime: other.modificationTime,
+                               duration: 4, bpm: 126, bpmSource: .embedded, musicalAnalysisStatus: .done)
+        ])
+
+        let override = UserMetadataOverride(
+            bpm: .set(126),
+            key: .set(MusicalKey(parsing: "Cm")!),
+            rootNote: .set(RootNote(midiNote: 48)!)
+        )
+        let effective = try await index.setUserMetadataOverride(override, for: entry)
+        #expect(effective?.bpm == 126 && effective?.bpmSource == .user)
+        #expect(effective?.musicalKey == MusicalKey(parsing: "Cm") && effective?.keySource == .user)
+        #expect(effective?.rootNote == RootNote(midiNote: 48) && effective?.rootNoteSource == .user)
+        #expect(await index.userMetadataOverride(forPath: entry.path) == override)
+
+        #expect(try await index.search(query: SearchQuery("bass bpm:126"), activeLibraryIDs: [libID]).map(\.path) == [entry.path])
+        #expect(try await index.search(query: SearchQuery("bass bpm:100"), activeLibraryIDs: [libID]).isEmpty)
+        #expect(try await index.search(query: SearchQuery("bass key:Cm"), activeLibraryIDs: [libID]).map(\.path) == [entry.path])
+        #expect(try await index.search(query: SearchQuery("bass key:Am"), activeLibraryIDs: [libID]).isEmpty)
+        #expect(try await index.search(query: SearchQuery("bass root:C3"), activeLibraryIDs: [libID]).map(\.path) == [entry.path])
+
+        // A later automatic analysis commit updates the reproducible row but cannot alter the effective user correction.
+        try await index.commitMusicalAnalyses([
+            MusicalAnalysisCommitRecord(path: entry.path, bpm: 97, bpmConfidence: 0.9,
+                                        musicalKey: MusicalKey(parsing: "Dm"), keyConfidence: 0.9,
+                                        rootNote: RootNote(midiNote: 38), rootNoteConfidence: 0.9,
+                                        status: .done, source: FileCacheKey(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime))
+        ])
+        let stillEffective = await index.metadata(forPath: entry.path)
+        #expect(stillEffective?.bpm == 126 && stillEffective?.musicalKey == MusicalKey(parsing: "Cm"))
+        #expect(stillEffective?.rootNote == RootNote(midiNote: 48))
+
+        // Reset removes the user overlay and reveals the latest automatic analysis rather than destroying it.
+        let reverted = try await index.setUserMetadataOverride(nil, for: entry)
+        #expect(reverted?.bpm == 97 && reverted?.bpmSource == .analyzed)
+        #expect(reverted?.musicalKey == MusicalKey(parsing: "Dm") && reverted?.keySource == .analyzed)
+        #expect(reverted?.rootNote == RootNote(midiNote: 36) && reverted?.rootNoteSource == .analyzed)
+        #expect(await index.userMetadataOverride(forPath: entry.path) == nil)
+    }
+
+    @Test("Cleared user metadata is an explicit unknown for search and does not resurrect until reset")
+    func clearedUserMetadataOverrideIsExplicitUnknown() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libID = UUID()
+        let entry = FileEntry(path: "/Lib/Pads/Hallucinated Pad.wav", displayParentPath: "Lib/Pads", libraryID: libID, libraryName: "Lib", fileSize: 300_000, modificationTime: 100)
+        try await index.syncLibrary(libraryID: libID, entries: [entry])
+        try await index.upsertMetadata([
+            FileMetadataRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                               duration: 8, bpm: 88, bpmSource: .analyzed,
+                               musicalKey: MusicalKey(parsing: "F#m"), keySource: .analyzed,
+                               musicalAnalysisStatus: .done)
+        ])
+
+        let cleared = UserMetadataOverride(bpm: .cleared, key: .cleared)
+        let effective = try await index.setUserMetadataOverride(cleared, for: entry)
+        #expect(effective?.bpm == nil && effective?.bpmSource == .user)
+        #expect(effective?.musicalKey == nil && effective?.keySource == .user)
+        #expect(try await index.search(query: SearchQuery("pad bpm:88"), activeLibraryIDs: [libID]).isEmpty)
+        #expect(try await index.search(query: SearchQuery("pad key:F#m"), activeLibraryIDs: [libID]).isEmpty)
+        #expect(try await index.search(query: SearchQuery("pad -key:F#m"), activeLibraryIDs: [libID]).map(\.path) == [entry.path])
+
+        let reverted = try await index.setUserMetadataOverride(nil, for: entry)
+        #expect(reverted?.bpm == 88 && reverted?.musicalKey == MusicalKey(parsing: "F#m"))
+    }
+
+    @Test("User metadata corrections survive file-content edits at the same path")
+    func userMetadataOverridesSurviveFileEditsAtSamePath() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libID = UUID()
+        let original = FileEntry(path: "/Lib/Loops/Edited Loop.wav", displayParentPath: "Lib/Loops", libraryID: libID, libraryName: "Lib", fileSize: 200_000, modificationTime: 100)
+        try await index.syncLibrary(libraryID: libID, entries: [original])
+        try await index.upsertMetadata([
+            FileMetadataRecord(path: original.path, fileSize: original.fileSize, mtime: original.modificationTime,
+                               bpm: 100, bpmSource: .analyzed, musicalAnalysisStatus: .done)
+        ])
+        _ = try await index.setUserMetadataOverride(UserMetadataOverride(bpm: .set(126)), for: original)
+
+        let edited = FileEntry(path: original.path, displayParentPath: original.displayParentPath, libraryID: libID, libraryName: "Lib", fileSize: 220_000, modificationTime: 200)
+        try await index.syncLibrary(libraryID: libID, entries: [edited])
+        try await index.upsertMetadata([
+            FileMetadataRecord(path: edited.path, fileSize: edited.fileSize, mtime: edited.modificationTime,
+                               bpm: 94, bpmSource: .analyzed, musicalAnalysisStatus: .done)
+        ])
+
+        let effective = await index.metadata(forPath: edited.path)
+        #expect(effective?.bpm == 126 && effective?.bpmSource == .user)
+        #expect(await index.rawMetadata(forPath: edited.path)?.bpm == 94)
+    }
+
+    @Test("Invalid user metadata corrections are rejected before persistence")
+    func invalidUserMetadataCorrectionsAreRejected() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let entry = FileEntry(path: "/Lib/Kick.wav", libraryID: UUID(), libraryName: "Lib", fileSize: 100, modificationTime: 1)
+
+        do {
+            _ = try await index.setUserMetadataOverride(UserMetadataOverride(bpm: .set(.nan)), for: entry)
+            Issue.record("NaN BPM correction was accepted")
+        } catch { #expect(error is SearchIndexError) }
+        do {
+            _ = try await index.setUserMetadataOverride(UserMetadataOverride(bpm: .set(301)), for: entry)
+            Issue.record("out-of-domain BPM correction was accepted")
+        } catch { #expect(error is SearchIndexError) }
+        do {
+            _ = try await index.setUserMetadataOverride(
+                UserMetadataOverride(rootNote: .set(RootNote(pitchClass: 0, octave: 1, midiNote: 48))),
+                for: entry
+            )
+            Issue.record("inconsistent root correction was accepted")
+        } catch { #expect(error is SearchIndexError) }
+        #expect(try await index.metadata(forPath: entry.path) == nil)
+    }
+
+    @Test("Metadata-filter search remains responsive with user override overlay")
+    func metadataFilterSearchScaleBenchmark() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libID = UUID()
+        var entries: [FileEntry] = []
+        entries.reserveCapacity(20_000)
+        var metadata: [FileMetadataRecord] = []
+        metadata.reserveCapacity(20_000)
+        for i in 0..<20_000 {
+            let folder = i / 500
+            let path = "/Samples/Pack_\(folder)/Loop_\(String(format: "%05d", i)).wav"
+            entries.append(FileEntry(path: path, displayParentPath: "Samples/Pack_\(folder)", libraryID: libID, libraryName: "Samples", fileSize: 1_000))
+            metadata.append(FileMetadataRecord(
+                path: path, fileSize: 1_000, mtime: 0,
+                bpm: 118 + Double(i % 20), bpmSource: .analyzed,
+                musicalKey: MusicalKey(parsing: i.isMultiple(of: 2) ? "Am" : "C"),
+                keySource: .analyzed
+            ))
+        }
+        try await index.syncLibrary(libraryID: libID, entries: entries)
+        try await index.upsertMetadata(metadata)
+
+        func measure(_ query: String, repetitions: Int = 10) async throws -> (milliseconds: Double, hits: Int) {
+            var hits = 0
+            let start = CFAbsoluteTimeGetCurrent()
+            for _ in 0..<repetitions {
+                hits = try await index.search(query: SearchQuery(query), activeLibraryIDs: [libID]).count
+            }
+            return ((CFAbsoluteTimeGetCurrent() - start) * 1000.0 / Double(repetitions), hits)
+        }
+
+        let beforeOverrides = try await measure("bpm:126 key:Am")
+        for i in 0..<500 {
+            let entry = entries[(i * 17) % entries.count]
+            _ = try await index.setUserMetadataOverride(
+                UserMetadataOverride(bpm: .set(126), key: .set(MusicalKey(parsing: "Cm")!)),
+                for: entry
+            )
+        }
+        let afterOverrides = try await measure("bpm:126 key:Am")
+        print(String(format: "[BENCH] metadata-filter query empty-overlay=%.2f ms, with-500-overrides=%.2f ms (hits %d -> %d)", beforeOverrides.milliseconds, afterOverrides.milliseconds, beforeOverrides.hits, afterOverrides.hits))
+        #expect(beforeOverrides.hits == 1_000)
+        #expect(afterOverrides.hits == 975)
+        #expect(afterOverrides.milliseconds < 250.0)
+    }
+
+    @Test("Analysis queues consume raw automatic metadata while user corrections stay an overlay")
+    func analysisQueueUsesRawMetadataUnderUserOverrides() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let libID = UUID()
+        let entry = FileEntry(path: "/Lib/Loops/Raw Overlay Loop.wav", displayParentPath: "Lib/Loops", libraryID: libID, libraryName: "Lib", fileSize: 200_000, modificationTime: 100)
+        try await index.syncLibrary(libraryID: libID, entries: [entry])
+        try await index.upsertMetadata([
+            FileMetadataRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                               duration: 4, bpm: 100, bpmSource: .analyzed,
+                               musicalKey: MusicalKey(parsing: "Am"), keySource: .analyzed,
+                               musicalAnalysisStatus: .pending)
+        ])
+        let effective = try await index.setUserMetadataOverride(
+            UserMetadataOverride(bpm: .set(126), key: .set(MusicalKey(parsing: "Cm")!)),
+            for: entry
+        )
+        #expect(effective?.bpm == 126 && effective?.musicalKey == MusicalKey(parsing: "Cm"))
+        let sanitized = try #require(effective?.removingUserMetadataOverrides())
+        #expect(sanitized.bpm == nil && sanitized.bpmSource == .none)
+        #expect(sanitized.musicalKey == nil && sanitized.keySource == .none)
+
+        let jobs = try await index.audioJobs(activeLibraryIDs: [libID], after: 0, limit: 10, embeddings: false, musical: true)
+        let queued = jobs.first { $0.entry.path == entry.path }
+        #expect(queued?.entry.metadata?.bpm == 100 && queued?.entry.metadata?.bpmSource == .analyzed)
+        #expect(queued?.entry.metadata?.musicalKey == MusicalKey(parsing: "Am") && queued?.entry.metadata?.keySource == .analyzed)
+    }
+
+    @Test("User corrections create effective metadata for unregistered files without requiring library indexing")
+    func userMetadataOverrideSupportsUnregisteredFiles() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let entry = FileEntry(path: "/Downloads/Unknown Bass.wav", fileSize: 1234, modificationTime: 200)
+        let base = FileMetadataRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                                      duration: 1.2, formatLabel: "WAV", musicalAnalysisStatus: .pending)
+        let result = try await index.setUserMetadataOverride(
+            UserMetadataOverride(rootNote: .set(RootNote(pitchClass: 2, octave: 1, midiNote: 26))),
+            for: entry,
+            baseMetadata: base
+        )
+        #expect(result?.rootNote?.displayName == "D1")
+        #expect(result?.rootNoteSource == .user)
+        let map = await index.metadataByPaths([entry.path])
+        #expect(map[entry.path]?.rootNote?.displayName == "D1")
+        #expect(map[entry.path]?.duration == 1.2)
     }
 
     // MARK: - Embedded Metadata Extraction (WAV acid/smpl/LIST/ID3, FLAC Vorbis, MIDI 0x59)
@@ -425,6 +642,42 @@ struct MetadataAndQueryTests {
         #expect(settings.libraries.map(\.id) == [libID])
         #expect(settings.libraries.first?.path == "/OldLib" && settings.launchAtLogin && settings.backgroundAnalysisEnabled)
         #expect(try Data(contentsOf: settingsURL) == settingsData)
+    }
+
+    @Test("Cache schema rebuild preserves user metadata corrections as user data")
+    func schemaRebuildPreservesUserMetadataOverrides() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("glint_override_schema_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let dbURL = tmpDir.appendingPathComponent("search_index.sqlite")
+        let entry = FileEntry(path: "/Lib/Bass Corrected.wav", fileSize: 1234, modificationTime: 100)
+        let override = UserMetadataOverride(bpm: .set(126), key: .set(MusicalKey(parsing: "Cm")!))
+
+        var index: SQLiteSearchIndex? = try SQLiteSearchIndex(databaseURL: dbURL)
+        _ = try await index?.setUserMetadataOverride(override, for: entry)
+        #expect(await index?.userMetadataOverride(forPath: entry.path) == override)
+        index = nil
+
+        var rawDB: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &rawDB) == SQLITE_OK)
+        let staleVersion = SQLiteSearchIndex.currentSchemaVersion - 1
+        #expect(sqlite3_exec(rawDB, "PRAGMA user_version = \(staleVersion);", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(rawDB)
+
+        let rebuilt = try SQLiteSearchIndex(databaseURL: dbURL)
+        #expect(await rebuilt.schemaVersion() == SQLiteSearchIndex.currentSchemaVersion)
+        #expect(await rebuilt.userMetadataOverride(forPath: entry.path) == override)
+        let synthesized = await rebuilt.metadata(forPath: entry.path)
+        #expect(synthesized?.bpm == 126 && synthesized?.bpmSource == .user)
+        #expect(synthesized?.musicalKey == MusicalKey(parsing: "Cm") && synthesized?.keySource == .user)
+
+        try await rebuilt.upsertMetadata([
+            FileMetadataRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                               duration: 2, bpm: 96, bpmSource: .analyzed, musicalAnalysisStatus: .done)
+        ])
+        let effective = await rebuilt.metadata(forPath: entry.path)
+        #expect(effective?.duration == 2)
+        #expect(effective?.bpm == 126 && effective?.bpmSource == .user)
     }
 
     // MARK: - Binary Fixture Builders

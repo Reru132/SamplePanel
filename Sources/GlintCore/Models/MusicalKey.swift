@@ -208,7 +208,7 @@ public struct RootNote: Hashable, Sendable {
 }
 
 public enum MetadataSource: String, Hashable, Sendable {
-    case none, embedded, midi, filename, analyzed
+    case none, embedded, midi, filename, analyzed, user
 
     public var displayLabel: String {
         switch self {
@@ -217,7 +217,89 @@ public enum MetadataSource: String, Hashable, Sendable {
         case .midi: return "MIDI"
         case .filename: return "Filename"
         case .analyzed: return "Analyzed"
+        case .user: return "User"
         }
+    }
+}
+
+/// Tri-state user correction for one metadata field. `cleared` is an explicit
+/// user assertion that the field is unknown, not merely the absence of a value.
+public enum MetadataOverrideValue<Value: Hashable & Sendable>: Hashable, Sendable {
+    case automatic
+    case cleared
+    case set(Value)
+
+    public var isAutomatic: Bool {
+        if case .automatic = self { return true }
+        return false
+    }
+}
+
+/// User-owned musical metadata corrections. These rows are not derived cache data:
+/// they survive cache-schema rebuilds and are overlaid onto automatic metadata at read time.
+public struct UserMetadataOverride: Hashable, Sendable {
+    public var bpm: MetadataOverrideValue<Double>
+    public var key: MetadataOverrideValue<MusicalKey>
+    public var rootNote: MetadataOverrideValue<RootNote>
+    public var updatedAt: TimeInterval
+
+    public init(
+        bpm: MetadataOverrideValue<Double> = .automatic,
+        key: MetadataOverrideValue<MusicalKey> = .automatic,
+        rootNote: MetadataOverrideValue<RootNote> = .automatic,
+        updatedAt: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        self.bpm = bpm
+        self.key = key
+        self.rootNote = rootNote
+        self.updatedAt = updatedAt
+    }
+
+    public var isEmpty: Bool {
+        bpm.isAutomatic && key.isAutomatic && rootNote.isAutomatic
+    }
+
+    public func applying(to record: FileMetadataRecord) -> FileMetadataRecord {
+        var out = record
+        switch bpm {
+        case .automatic:
+            break
+        case .cleared:
+            out.bpm = nil
+            out.bpmSource = .user
+            out.bpmConfidence = nil
+            out.bpmConflictNote = nil
+        case .set(let value):
+            out.bpm = value
+            out.bpmSource = .user
+            out.bpmConfidence = 1.0
+            out.bpmConflictNote = nil
+        }
+        switch key {
+        case .automatic:
+            break
+        case .cleared:
+            out.musicalKey = nil
+            out.keySource = .user
+            out.keyConfidence = nil
+        case .set(let value):
+            out.musicalKey = value
+            out.keySource = .user
+            out.keyConfidence = 1.0
+        }
+        switch rootNote {
+        case .automatic:
+            break
+        case .cleared:
+            out.rootNote = nil
+            out.rootNoteSource = .user
+            out.rootNoteConfidence = nil
+        case .set(let value):
+            out.rootNote = value
+            out.rootNoteSource = .user
+            out.rootNoteConfidence = 1.0
+        }
+        return out
     }
 }
 
@@ -281,19 +363,25 @@ internal enum AnalysisAuthority {
     }
 
     static func hasAuthoritativeBPM(_ meta: FileMetadataRecord?) -> Bool {
-        guard let meta, meta.bpm != nil else { return false }
+        guard let meta else { return false }
+        if meta.bpmSource == .user { return true }
+        guard meta.bpm != nil else { return false }
         if meta.bpmSource == .embedded || meta.bpmSource == .midi { return true }
         return meta.bpmSource == .filename && (meta.bpmConfidence ?? 0) >= authoritativeFilenameBPMConfidence
     }
 
     static func hasAuthoritativeKey(_ meta: FileMetadataRecord?) -> Bool {
-        guard let meta, meta.musicalKey != nil else { return false }
+        guard let meta else { return false }
+        if meta.keySource == .user { return true }
+        guard meta.musicalKey != nil else { return false }
         if meta.keySource == .embedded || meta.keySource == .midi { return true }
         return meta.keySource == .filename && (meta.keyConfidence ?? 0) >= authoritativeFilenameKeyConfidence
     }
 
     static func hasExactAuthoritativeRoot(_ meta: FileMetadataRecord?) -> Bool {
-        guard let meta, meta.rootNote != nil else { return false }
+        guard let meta else { return false }
+        if meta.rootNoteSource == .user { return true }
+        guard meta.rootNote != nil else { return false }
         if meta.rootNoteSource == .embedded || meta.rootNoteSource == .midi { return true }
         return meta.rootNoteSource == .filename && meta.rootNote?.octave != nil
     }
@@ -427,7 +515,7 @@ internal enum AnalysisAuthority {
                 out.bpmConflictNote = commit.bpmConflictNote
             }
 
-            let keepKey = existing.keySource == .embedded || existing.keySource == .midi
+            let keepKey = existing.keySource == .user || existing.keySource == .embedded || existing.keySource == .midi
                 || (existing.keySource == .filename && (existing.keyConfidence ?? 0) >= authoritativeFilenameKeyConfidence)
             if !keepKey {
                 out.musicalKey = commit.musicalKey
@@ -439,7 +527,7 @@ internal enum AnalysisAuthority {
         // Keep exact source tags and any pitch result already completed for this file.
         if !hasCompletedRoot(existing) && (commit.rootNote != nil || !hasAuthoritativeKey(existing)) {
             switch existing.rootNoteSource {
-            case .embedded, .midi:
+            case .embedded, .midi, .user:
                 break
             case .filename:
                 if let existingRoot = existing.rootNote, existingRoot.octave == nil,
@@ -632,6 +720,29 @@ public struct FileMetadataRecord: Hashable, @unchecked Sendable {
 
     public var channelLabel: String? { box.value.channels.flatMap(AudioMetadata.formatChannels) }
     public var sampleRateLabel: String? { box.value.sampleRate.flatMap(AudioMetadata.formatSampleRate) }
+
+    /// Automatic-cache view of an effective record. User corrections are overlays, never
+    /// reproducible extraction or DSP evidence, so analysis must not write them back as `.analyzed` rows.
+    internal func removingUserMetadataOverrides() -> FileMetadataRecord {
+        var out = self
+        if out.bpmSource == .user {
+            out.bpm = nil
+            out.bpmSource = .none
+            out.bpmConfidence = nil
+            out.bpmConflictNote = nil
+        }
+        if out.keySource == .user {
+            out.musicalKey = nil
+            out.keySource = .none
+            out.keyConfidence = nil
+        }
+        if out.rootNoteSource == .user {
+            out.rootNote = nil
+            out.rootNoteSource = .none
+            out.rootNoteConfidence = nil
+        }
+        return out
+    }
 }
 
 /// Usage history metrics recorded strictly on accepted external drag-and-drop completions.

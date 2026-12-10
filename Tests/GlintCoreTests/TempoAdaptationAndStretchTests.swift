@@ -242,6 +242,9 @@ struct TempoAdaptationAndStretchTests {
         #expect(decision("Hit_128", duration: 3.75, bpm: 128) == .ineligible(.oneShotSample))
         #expect(decision("Hit_128", duration: 3.75, bpm: 128, source: .embedded).willStretch)
         #expect(decision("Hit_128", duration: 0.2, bpm: 128, source: .embedded) == .ineligible(.tooShort))
+        #expect(decision("Hit_128", duration: 3.75, bpm: 128, source: .user, confidence: 1.0).willStretch)
+        #expect(decision("Hit_128", duration: 0.2, bpm: 128, source: .user, confidence: 1.0) == .ineligible(.tooShort))
+        #expect(decision("Hit_128", duration: 3.75, bpm: nil, source: .user, confidence: 1.0) == .ineligible(.missingBPM))
     }
 
     // MARK: - 2. AudioTimeStretcher Accuracy: Duration, Pitch Preservation, Stereo Image & Speed

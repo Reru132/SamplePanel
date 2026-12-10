@@ -227,8 +227,9 @@ public final class BackgroundAnalysisCoordinator: @unchecked Sendable {
                 postProgressChanged()
             }
             let featureStatus = await searchIndex.embeddingStatus(for: entry)
+            let raw = await searchIndex.rawMetadata(forPath: entry.path).flatMap { $0.matchesFile(entry) ? $0 : nil }
             var source = entry
-            source.metadata = meta
+            source.metadata = raw ?? meta.removingUserMetadataOverrides()
             let needsMusicalOnDemand = includeMusical && meta.needsOnDemandMusicalAnalysis(category: entry.category)
             let job = SQLiteSearchIndex.AnalysisJob(
                 id: 0, entry: source,
@@ -290,7 +291,8 @@ public final class BackgroundAnalysisCoordinator: @unchecked Sendable {
         try Task.checkCancellation()
         // DSP and feature extraction are independent once PCM exists. Never fail DSP because ML failed.
         let musical = job.needsMusical ? musicalWrite(MusicalAnalyzer.analyze(
-            monoSamples: loaded.samples, sampleRate: loaded.sampleRate, fileDuration: loaded.fileDuration, existingMetadata: entry.metadata
+            monoSamples: loaded.samples, sampleRate: loaded.sampleRate, fileDuration: loaded.fileDuration,
+            existingMetadata: entry.metadata?.removingUserMetadataOverrides()
         )) : nil
         guard job.needsEmbedding else { return (nil, musical, true) }
         do {
