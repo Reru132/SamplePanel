@@ -397,6 +397,53 @@ struct AlgorithmicRedesignTests {
         }
     }
 
+    @Test("Dense and gathered exact dots agree across tile boundaries")
+    func exactTileBoundaries() {
+        let dimensions = 512, count = 1_557
+        let matrix = (0..<(count * dimensions)).map { Float(($0 &* 17 ^ ($0 >> 7)) % 31 - 15) / 32 }
+        let query = (0..<dimensions).map { Float($0 % 9 - 4) / 8 }
+        let packed = matrix.map { Float16($0).bitPattern }
+        let selected = (0..<count).filter { !$0.isMultiple(of: 3) }
+        let oracle = SimilaritySearchEngine.computeCosineScores(matrix: matrix, rowCount: count, dimensions: dimensions, query: query)
+        #expect(SimilaritySearchEngine.computeCosineScoresTiled(float16Matrix: packed, rowCount: count,
+            dimensions: dimensions, query: query) == oracle)
+        #expect(SimilaritySearchEngine.computeCosineScoresTiled(float16Matrix: packed, rowCount: count,
+            dimensions: dimensions, query: query, selecting: selected) == selected.map { oracle[$0] })
+    }
+
+    @Test("Existing v8 non-unit vectors require screening bounds from the actual data")
+    func nonUnitScreeningAndSmallFolder() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let lib = UUID(), dims = AudioFeatureExtractor.expectedDimensions
+        let entries = (0..<32).map { i in
+            FileEntry(path: "/Lib/\(i < 3 ? "Small" : "Large")/sample-\(i).wav", libraryID: lib)
+        }
+        try await index.syncLibrary(libraryID: lib, entries: entries)
+        try await index.upsertEmbeddings(entries.enumerated().map { i, entry in
+            // In the half-precision screen, 1/4096 increments disappear after 1 in each lane.
+            // Exact scores are 8 + 248/4096 for row 1 and 8 + 1/32 for row 2.
+            let v = (0..<dims).map { j -> Float in
+                switch i {
+                case 0: return 1 / 32
+                case 1: return j < 8 ? 32 : (j % 16 < 8 ? 1 / 128 : 0)
+                case 2: return j < 8 ? 32.125 : 0
+                default: return 0
+                }
+            }
+            return EmbeddingWriteRecord(path: entry.path, fileSize: entry.fileSize, mtime: entry.modificationTime,
+                modelVersion: FileMetadataRecord.currentEmbeddingModelVersion, dimensions: dims,
+                vectorFloat16Data: AudioFeatureExtractor.encodeFloat16Vector(v), status: .done)
+        })
+        let engine = SimilaritySearchEngine(searchIndex: index)
+        let all = try await engine.findSimilar(to: entries[0], activeLibraryIDs: [lib], limit: 1)
+        let small = try await engine.findSimilar(to: entries[0], activeLibraryIDs: [lib], folderPrefix: "/Lib/Small", limit: 1)
+        #expect(all.analyzedCandidateCount == 32 && small.analyzedCandidateCount == 3)
+        for result in [all, small] {
+            #expect(result.matches.map(\.entry.path) == [entries[1].path])
+            #expect(result.matches.first?.cosineSimilarity == 8 + 248.0 / 4096)
+        }
+    }
+
     // MARK: - 7. FourFingerTapRecognizer Bounded Device Table
 
     @Test("FourFingerTapRecognizer evicts idle devices across >8 device IDs without interrupting an active gesture")

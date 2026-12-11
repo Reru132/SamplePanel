@@ -279,7 +279,6 @@ public final class LibraryManager: @unchecked Sendable {
                 if result.includesDescendants {
                     let total = await searchIndex.fileCount(libraryID: library.id)
                     setStatus(.idle(fileCount: total), for: library.id, session: token)
-                    if batch.requiresFullRescan { analysisCoordinator.scheduleAnalysis() }
                 }
             } catch is CancellationError {
                 return
@@ -318,7 +317,7 @@ public final class LibraryManager: @unchecked Sendable {
                    let changed = try await searchIndex.updateKnownFiles(libraryID: library.id, files: files) {
                     let event = LibraryFileChange(directories: Array(Set(files.map { ($0.path as NSString).deletingLastPathComponent })),
                                                   includesDescendants: false, mayChangeOutline: false)
-                    publishReconciliation(event, indexChanged: changed, publishTree: changed)
+                    publishReconciliation(event, requestAnalysis: changed, publishTree: changed)
                     return event
                 }
             }
@@ -328,7 +327,7 @@ public final class LibraryManager: @unchecked Sendable {
                     libraryID: library.id, upserts: delta.upserts, deletes: delta.deletes, retainingCachesUnder: excluded
                 )
                 let event = LibraryFileChange(directories: delta.directories, includesDescendants: false, mayChangeOutline: false)
-                publishReconciliation(event, indexChanged: changed, publishTree: changed)
+                publishReconciliation(event, requestAnalysis: changed, publishTree: changed)
                 return event
             }
         }
@@ -354,7 +353,9 @@ public final class LibraryManager: @unchecked Sendable {
         var changed = false
         defer {
             let event = LibraryFileChange(directories: complete, includesDescendants: true, mayChangeOutline: mayChangeOutline)
-            publishReconciliation(event, indexChanged: changed, publishTree: !complete.isEmpty)
+            // A completed full scan can also make previously unavailable files retryable.
+            publishReconciliation(event, requestAnalysis: changed || (batch.requiresFullRescan && !complete.isEmpty),
+                                  publishTree: !complete.isEmpty)
         }
         var failure: Error?
         for directory in scopes.sorted(by: { $0.count < $1.count }) {
@@ -372,9 +373,9 @@ public final class LibraryManager: @unchecked Sendable {
         return LibraryFileChange(directories: complete, includesDescendants: true, mayChangeOutline: mayChangeOutline)
     }
 
-    private func publishReconciliation(_ event: LibraryFileChange, indexChanged: Bool, publishTree: Bool) {
+    private func publishReconciliation(_ event: LibraryFileChange, requestAnalysis: Bool, publishTree: Bool) {
         guard !Task.isCancelled else { return }
-        if indexChanged { analysisCoordinator.scheduleAnalysis() }
+        if requestAnalysis { analysisCoordinator.scheduleAnalysis() }
         if publishTree {
             NotificationCenter.default.post(name: Self.fileTreeDidReconcileNotification, object: self,
                                             userInfo: ["change": event])
@@ -653,7 +654,8 @@ public final class LibraryManager: @unchecked Sendable {
                 } else if query.requiresFileMetadata {
                     enriched.metadata = MetadataExtractor.extractFastMetadata(for: item)
                 }
-                guard query.matches(entry: enriched) else { continue }
+                // The scan already matched keywords and type before metadata hydration.
+                guard query.matchesMetadata(enriched.metadata) else { continue }
                 let score = query.combinedRankScore(entry: enriched, usage: enriched.usageStats, now: now)
                 let rank = SearchQuery.Rank(score: score, name: enriched.name, path: enriched.path)
                 heap.insert((rank, enriched.name as CFString, enriched), precedes: precedes)

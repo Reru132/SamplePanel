@@ -45,6 +45,43 @@ struct AnalysisQueueTests {
         try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
     }
 
+    @Test("Queue cursors seek one root and preserve eligibility across cached statements")
+    func libraryScopedQueueCursors() async throws {
+        let index = try SQLiteSearchIndex(inMemory: true)
+        let a = UUID(), b = UUID()
+        let raw = FileEntry(path: "/A/raw.wav", libraryID: a)
+        let midi = FileEntry(path: "/A/score.mid", libraryID: a)
+        let ready = FileEntry(path: "/A/ready.wav", libraryID: a)
+        let musical = FileEntry(path: "/A/needs-tempo.wav", libraryID: a)
+        let other = FileEntry(path: "/B/other.wav", libraryID: b)
+        try await index.syncLibrary(libraryID: a, entries: [raw, midi, ready, musical])
+        try await index.syncLibrary(libraryID: b, entries: [other])
+        try await index.upsertMetadata([
+            FileMetadataRecord(path: ready.path, fileSize: ready.fileSize, mtime: ready.modificationTime,
+                               musicalAnalysisStatus: .done),
+            FileMetadataRecord(path: musical.path, fileSize: musical.fileSize, mtime: musical.modificationTime)
+        ])
+        for file in [ready, musical] {
+            let dims = AudioFeatureExtractor.expectedDimensions
+            try await index.upsertEmbedding(path: file.path, fileSize: file.fileSize, mtime: file.modificationTime,
+                                            modelVersion: FileMetadataRecord.currentEmbeddingModelVersion, dimensions: dims,
+                                            vectorFloat16Data: Data(repeating: 0, count: dims * 2), status: .done)
+        }
+
+        let head = try #require(try await index.metadataJobs(libraryID: a, after: 0, limit: 1).first)
+        #expect(head.entry.path == raw.path)
+        #expect(try await index.metadataJobs(libraryID: b, after: 0, limit: 1).map(\.entry.path) == [other.path])
+        #expect(try await index.metadataJobs(libraryID: a, after: head.id, limit: 8).map(\.entry.path) == [midi.path])
+        let first = try #require(try await index.audioJobs(libraryID: a, after: 0, limit: 1, embeddings: true, musical: true).first)
+        #expect(first.entry.path == raw.path && first.needsEmbedding && !first.needsMusical)
+        let second = try #require(try await index.audioJobs(libraryID: a, after: first.id, limit: 1, embeddings: true, musical: true).first)
+        #expect(second.entry.path == musical.path && second.needsMusical && !second.needsEmbedding)
+        #expect(try await index.audioJobs(libraryID: a, after: second.id, limit: 8, embeddings: true, musical: true).isEmpty)
+        #expect(try await index.audioJobs(libraryID: a, after: 0, limit: 8, embeddings: true, musical: false).map(\.entry.path) == [raw.path])
+        #expect(try await index.audioJobs(libraryID: a, after: 0, limit: 8, embeddings: false, musical: true).map(\.entry.path) == [musical.path])
+        #expect(try await index.audioJobs(libraryID: a, after: 0, limit: 8, embeddings: false, musical: false).isEmpty)
+    }
+
     @Test("Missing head pages and invalid WAV do not prevent later analysis or reuse after reopen")
     func mixedBatch() async throws {
         let dir = try directory()
@@ -214,7 +251,7 @@ struct AnalysisQueueTests {
                 == .bypassed(sourceBPM: 120, targetBPM: 120))
         #expect(TempoAdaptationPolicy.midiPreviewState(sourceBPM: meta.midiPreviewBPM, config: .init(isEnabled: true, targetBPM: 180))
                 == .adapted(sourceBPM: 120, targetBPM: 180, rate: 1.5))
-        #expect(try await index.metadataJobs(activeLibraryIDs: [id], after: 0, limit: 64).isEmpty)
+        #expect(try await index.metadataJobs(libraryID: id, after: 0, limit: 64).isEmpty)
     }
 
     @Test("A failed musical pass preserves the last result and is retried only on request")
@@ -238,7 +275,7 @@ struct AnalysisQueueTests {
         var failed = try #require(await index.metadata(forPath: file.path))
         #expect(failed.musicalAnalysisStatus == .failed)
         #expect(failed.updatedAt > prior.updatedAt)
-        #expect(await index.pendingMusicalAnalysisEntries(activeLibraryIDs: [id]).isEmpty)
+        #expect(try await index.audioJobs(libraryID: id, after: 0, limit: 50, embeddings: false, musical: true).isEmpty)
         #expect(failed.needsOnDemandMusicalAnalysis(category: .audio))
         let reopened = try SQLiteSearchIndex(databaseURL: db)
         await coordinator(reopened, dir, id).runFullPassSynchronously(includeEmbeddings: false)

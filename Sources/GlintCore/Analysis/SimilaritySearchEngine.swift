@@ -237,7 +237,15 @@ public actor SimilaritySearchEngine {
             return ([], -.infinity, [])
         }
 
-        if dims & 7 == 0, rows > limit * 4, snapshot.maxRowNorm.isFinite, snapshot.maxRowNorm > 0 {
+        var selectedRows: [Int]?
+        if let allowedIDs, allowedIDs.count <= min(512, rows / 4) {
+            // For a small warm folder, exact scoring of at most one tile is cheaper than
+            // screening the whole all-library snapshot. Preserve snapshot order for ties.
+            selectedRows = snapshot.fileIDs.indices.filter { i in
+                let id = snapshot.fileIDs[i]
+                return id != excludingRowID && allowedIDs.contains(id)
+            }
+        } else if dims & 7 == 0, limit <= (rows - 1) / 4, snapshot.maxRowNorm.isFinite, snapshot.maxRowNorm > 0 {
             var q16 = [Float16](unsafeUninitializedCapacity: dims) { _, c in c = dims }
             var q16Sq: Float = 0, qDiffSq: Float = 0
             for j in 0..<dims {
@@ -256,17 +264,15 @@ public actor SimilaritySearchEngine {
                     approx: approx, fileIDs: snapshot.fileIDs,
                     allowedIDs: allowedIDs, excludingRowID: excludingRowID, limit: limit, margin: 2.0 * eps
                 )
-                if shortlist.count <= (rows >> 1) {
-                    if shortlist.isEmpty { return ([], -.infinity, []) }
-                    let exact = scoreFloat16RowsExact(snapshot.float16Matrix, rows: shortlist, dimensions: dims, query: query)
-                    let shortIDs = shortlist.map { snapshot.fileIDs[$0] }
-                    return selectTopKByRowID(scores: exact, fileIDs: shortIDs, allowedIDs: nil, excludingRowID: nil, limit: limit)
-                }
+                if shortlist.count <= rows / 2 { selectedRows = shortlist }
             }
         }
 
-        let scores = computeCosineScoresTiled(float16Matrix: snapshot.float16Matrix, rowCount: rows, dimensions: dims, query: query)
-        return selectTopKByRowID(scores: scores, fileIDs: snapshot.fileIDs, allowedIDs: allowedIDs, excludingRowID: excludingRowID, limit: limit)
+        let scores = computeCosineScoresTiled(float16Matrix: snapshot.float16Matrix, rowCount: rows,
+                                             dimensions: dims, query: query, selecting: selectedRows)
+        return selectTopKByRowID(scores: scores, fileIDs: snapshot.fileIDs, rows: selectedRows,
+                                allowedIDs: selectedRows == nil ? allowedIDs : nil,
+                                excludingRowID: selectedRows == nil ? excludingRowID : nil, limit: limit)
     }
 
     private static func computeApproxFloat16Scores(_ float16Matrix: [UInt16], rowCount: Int, dimensions: Int, query16: [Float16]) -> [Float] {
@@ -346,44 +352,45 @@ public actor SimilaritySearchEngine {
         vImageConvert_Planar16FtoPlanarF(&srcV, &dstV, vImage_Flags(kvImageDoNotTile))
     }
 
-    private static func scoreFloat16RowsExact(_ float16Matrix: [UInt16], rows: [Int], dimensions: Int, query: [Float]) -> [Float] {
-        let count = rows.count
-        var tile = [Float](unsafeUninitializedCapacity: count * dimensions) { _, c in c = count * dimensions }
-        float16Matrix.withUnsafeBufferPointer { mBuf in
-            tile.withUnsafeMutableBufferPointer { tBuf in
-                guard let mBase = mBuf.baseAddress, let tBase = tBuf.baseAddress else { return }
-                for (dstRow, srcRow) in rows.enumerated() {
-                    unpackFloat16Rows(src: mBase.advanced(by: srcRow * dimensions),
-                                      dst: tBase.advanced(by: dstRow * dimensions), rows: 1, dimensions: dimensions)
-                }
-            }
-        }
-        return computeCosineScores(matrix: tile, rowCount: count, dimensions: dimensions, query: query)
-    }
-
-    internal static func computeCosineScoresTiled(float16Matrix: [UInt16], rowCount: Int, dimensions: Int, query: [Float]) -> [Float] {
-        guard rowCount > 0, dimensions > 0, float16Matrix.count == rowCount * dimensions, query.count == dimensions else { return [] }
-        let tileRows = min(rowCount, 512)
-        var scores = [Float](unsafeUninitializedCapacity: rowCount) { _, c in c = rowCount }
-        var tile = [Float](unsafeUninitializedCapacity: tileRows * dimensions) { _, c in c = tileRows * dimensions }
-        float16Matrix.withUnsafeBufferPointer { mBuf in
-            query.withUnsafeBufferPointer { qBuf in
-                tile.withUnsafeMutableBufferPointer { tBuf in
-                    scores.withUnsafeMutableBufferPointer { sBuf in
-                        guard let mBase = mBuf.baseAddress, let qBase = qBuf.baseAddress,
-                              let tBase = tBuf.baseAddress, let sBase = sBuf.baseAddress else { return }
-                        var start = 0
-                        while start < rowCount {
-                            let rows = min(tileRows, rowCount - start)
-                            unpackFloat16Rows(src: mBase.advanced(by: start * dimensions), dst: tBase, rows: rows, dimensions: dimensions)
-                            vDSP_mmul(tBase, 1, qBase, 1, sBase.advanced(by: start), 1, vDSP_Length(rows), 1, vDSP_Length(dimensions))
-                            start += rows
+    /// Exact Float32 dots in snapshot order. A sparse selection gathers binary16 rows
+    /// before converting the same bounded tile; a contiguous scan needs no gather buffer.
+    internal static func computeCosineScoresTiled(
+        float16Matrix: [UInt16], rowCount: Int, dimensions: Int, query: [Float], selecting rows: [Int]? = nil
+    ) -> [Float] {
+        let count = rows?.count ?? rowCount
+        guard count > 0, dimensions > 0, float16Matrix.count == rowCount * dimensions, query.count == dimensions else { return [] }
+        let tileRows = min(count, 512)
+        let elements = tileRows * dimensions
+        return [Float](unsafeUninitializedCapacity: count) { scores, initialized in
+            float16Matrix.withUnsafeBufferPointer { matrix in
+                query.withUnsafeBufferPointer { query in
+                    withUnsafeTemporaryAllocation(of: Float.self, capacity: elements) { tile in
+                        withUnsafeTemporaryAllocation(of: UInt16.self, capacity: rows == nil ? 0 : elements) { gather in
+                            var start = 0
+                            while start < count {
+                                let n = min(tileRows, count - start)
+                                let source: UnsafePointer<UInt16>
+                                if let rows {
+                                    let target = gather.baseAddress!
+                                    for i in 0..<n {
+                                        target.advanced(by: i * dimensions).update(
+                                            from: matrix.baseAddress!.advanced(by: rows[start + i] * dimensions), count: dimensions)
+                                    }
+                                    source = UnsafePointer(target)
+                                } else {
+                                    source = matrix.baseAddress!.advanced(by: start * dimensions)
+                                }
+                                unpackFloat16Rows(src: source, dst: tile.baseAddress!, rows: n, dimensions: dimensions)
+                                vDSP_mmul(tile.baseAddress!, 1, query.baseAddress!, 1, scores.baseAddress!.advanced(by: start),
+                                          1, vDSP_Length(n), 1, vDSP_Length(dimensions))
+                                start += n
+                            }
                         }
                     }
                 }
             }
+            initialized = count
         }
-        return scores
     }
 
     /// Direct Accelerate `vDSP_mmul` exact cosine similarity computation (rowCount × dimensions * dimensions × 1).
@@ -402,7 +409,7 @@ public actor SimilaritySearchEngine {
     }
 
     private static func selectTopKByRowID(
-        scores: [Float], fileIDs: [Int64], allowedIDs: Set<Int64>?, excludingRowID: Int64?, limit: Int
+        scores: [Float], fileIDs: [Int64], rows: [Int]?, allowedIDs: Set<Int64>?, excludingRowID: Int64?, limit: Int
     ) -> (winners: [(fileID: Int64, score: Float)], cutoffScore: Float, cutoffTies: [Int64]) {
         guard limit > 0, !scores.isEmpty else { return ([], -.infinity, []) }
         var heap = TopKHeap<(fileID: Int64, score: Float)>(limit: limit)
@@ -414,7 +421,7 @@ public actor SimilaritySearchEngine {
             let s = scores[i]
             guard s.isFinite else { continue }
             if heap.isFull, let worst = heap.worst(precedes: precedes), s < worst.score { continue }
-            let fid = fileIDs[i]
+            let fid = fileIDs[rows?[i] ?? i]
             if fid == excludingRowID || (allowedIDs != nil && !allowedIDs!.contains(fid)) { continue }
 
             if !heap.isFull {

@@ -141,7 +141,7 @@ public final class BackgroundAnalysisCoordinator: @unchecked Sendable {
                 var cursor: Int64 = 0
                 while shouldContinue() {
                     let metaLimit = lock.withLock { isPanelVisible ? 64 : 192 }
-                    let jobs = try await searchIndex.metadataJobs(activeLibraryIDs: [library], after: cursor, limit: metaLimit)
+                    let jobs = try await searchIndex.metadataJobs(libraryID: library, after: cursor, limit: metaLimit)
                     guard let last = jobs.last else { break }
                     cursor = last.id
                     setPhase(.scanningMetadata)
@@ -168,7 +168,7 @@ public final class BackgroundAnalysisCoordinator: @unchecked Sendable {
             for library in libraries {
                 var cursor: Int64 = 0
                 while shouldContinue() {
-                    let jobs = try await searchIndex.audioJobs(activeLibraryIDs: [library], after: cursor, limit: 16,
+                    let jobs = try await searchIndex.audioJobs(libraryID: library, after: cursor, limit: 16,
                                                                embeddings: includeEmbeddings, musical: includeMusical)
                     guard let last = jobs.last else { break }
                     cursor = last.id

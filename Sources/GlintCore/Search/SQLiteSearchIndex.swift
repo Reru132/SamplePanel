@@ -581,8 +581,8 @@ public actor SQLiteSearchIndex {
             """,
             "CREATE INDEX IF NOT EXISTS idx_usage_last_used ON file_usage(last_used_at DESC);",
             "CREATE INDEX idx_files_progress ON files(library_id, category, mus_state, feat_state, meta_ok);",
-            "CREATE INDEX idx_files_meta_pending ON files(library_id, id) WHERE category IN ('audio', 'midi', 'impulseResponse') AND meta_ok = 0;",
-            "CREATE INDEX idx_files_audio_pending ON files(library_id, id) WHERE category IN ('audio', 'impulseResponse') AND (feat_state = 0 OR (category = 'audio' AND meta_ok = 1 AND mus_state = 0));",
+            "CREATE INDEX idx_files_meta_pending ON files(library_id, id) WHERE \(metadataPending);",
+            "CREATE INDEX idx_files_audio_pending ON files(library_id, id) WHERE \(audioPending);",
             "CREATE INDEX idx_meta_bpm ON file_metadata(bpm) WHERE bpm IS NOT NULL;",
             "CREATE INDEX idx_meta_key ON file_metadata(key_tonic, key_mode) WHERE key_tonic IS NOT NULL AND key_mode IS NOT NULL;",
             "CREATE INDEX idx_meta_root_note ON file_metadata(root_note_pc) WHERE root_note_pc IS NOT NULL;",
@@ -1373,6 +1373,12 @@ public actor SQLiteSearchIndex {
 
     // MARK: - Pending Background Work Queries (Backed by Partial Queue Indexes)
 
+    // Shared with the schema: SQLite must recognize the same WHERE predicate to use a partial index.
+    private static let metadataPending = "category IN ('audio', 'midi', 'impulseResponse') AND meta_ok = 0"
+    private static let embeddingPending = "feat_state = 0"
+    private static let musicalPending = "category = 'audio' AND meta_ok = 1 AND mus_state = 0"
+    private static let audioPending = "category IN ('audio', 'impulseResponse') AND (\(embeddingPending) OR (\(musicalPending)))"
+
     private static let fileMetadataJoin = """
     LEFT JOIN file_metadata m ON m.path = f.path AND m.file_size = f.file_size
         AND abs(m.mtime - f.mtime) < 0.001
@@ -1385,64 +1391,59 @@ public actor SQLiteSearchIndex {
         var needsMusical = false
     }
 
-    func metadataJobs(activeLibraryIDs: Set<UUID>, after id: Int64, limit: Int) throws -> [AnalysisJob] {
-        try analysisJobs(activeLibraryIDs: activeLibraryIDs, after: id, limit: limit, metadataOnly: true)
+    func metadataJobs(libraryID: UUID, after id: Int64, limit: Int) throws -> [AnalysisJob] {
+        try analysisJobs(libraryID: libraryID, after: id, limit: limit)
     }
 
     func audioJobs(
-        activeLibraryIDs: Set<UUID>, after id: Int64, limit: Int, embeddings: Bool, musical: Bool
+        libraryID: UUID, after id: Int64, limit: Int, embeddings: Bool, musical: Bool
     ) throws -> [AnalysisJob] {
         guard embeddings || musical else { return [] }
-        return try analysisJobs(activeLibraryIDs: activeLibraryIDs, after: id, limit: limit,
-                                metadataOnly: false, embeddings: embeddings, musical: musical)
+        return try analysisJobs(libraryID: libraryID, after: id, limit: limit, audio: (embeddings, musical))
     }
 
     private func analysisJobs(
-        activeLibraryIDs: Set<UUID>, after id: Int64, limit: Int, metadataOnly: Bool,
-        embeddings: Bool = false, musical: Bool = false
+        libraryID: UUID, after id: Int64, limit: Int, audio: (embeddings: Bool, musical: Bool)? = nil
     ) throws -> [AnalysisJob] {
-        guard let db, !activeLibraryIDs.isEmpty else { return [] }
-        let ph = Self.placeholders(activeLibraryIDs.count)
+        guard let db else { return [] }
+        // Each cursor belongs to one root. Seek the v8 queue indexes even when initial
+        // ANALYZE statistics still describe a fully pending library (and favor a rowid scan).
         let sql: String
-        if metadataOnly {
-            sql = """
-            SELECT f.library_id, f.library_name, f.path, f.name, f.parent_path,
-                   f.display_parent_path, f.category, f.file_size, f.mtime, f.id
-            FROM files f
-            WHERE f.library_id IN (\(ph)) AND f.id > ?
-              AND f.category IN ('audio', 'midi', 'impulseResponse') AND f.meta_ok = 0
-            ORDER BY f.id LIMIT ?;
-            """
-        } else {
-            let needsEmbExpr = embeddings ? "(f.feat_state = 0)" : "0"
-            let needsMusExpr = musical ? "(f.category = 'audio' AND f.meta_ok = 1 AND f.mus_state = 0)" : "0"
-            let filterExtra = (embeddings && musical) ? "" : (embeddings ? " AND f.feat_state = 0" : " AND f.category = 'audio' AND f.meta_ok = 1 AND f.mus_state = 0")
+        if let audio {
+            let embedding = audio.embeddings ? Self.embeddingPending : "0"
+            let musical = audio.musical ? Self.musicalPending : "0"
+            let extra = audio.embeddings && audio.musical ? "" : " AND (\(audio.embeddings ? embedding : musical))"
             sql = """
             SELECT f.library_id, f.library_name, f.path, f.name, f.parent_path,
                    f.display_parent_path, f.category, f.file_size, f.mtime, f.id,
-                   \(Self.metadataColumnsOnly), (\(needsEmbExpr)), (\(needsMusExpr))
-            FROM files f
+                   \(Self.metadataColumnsOnly), (\(embedding)), (\(musical))
+            FROM files f INDEXED BY idx_files_audio_pending
             \(Self.fileMetadataJoin)
-            WHERE f.library_id IN (\(ph)) AND f.id > ?
-              AND f.category IN ('audio', 'impulseResponse')
-              AND (f.feat_state = 0 OR (f.category = 'audio' AND f.meta_ok = 1 AND f.mus_state = 0))\(filterExtra)
+            WHERE f.library_id = ? AND f.id > ? AND \(Self.audioPending)\(extra)
+            ORDER BY f.id LIMIT ?;
+            """
+        } else {
+            sql = """
+            SELECT f.library_id, f.library_name, f.path, f.name, f.parent_path,
+                   f.display_parent_path, f.category, f.file_size, f.mtime, f.id
+            FROM files f INDEXED BY idx_files_meta_pending
+            WHERE f.library_id = ? AND f.id > ? AND \(Self.metadataPending)
             ORDER BY f.id LIMIT ?;
             """
         }
 
         var uuidCache: [String: UUID] = [:]
         var libNameCache: [String: String] = [:]
-        return try Self.withStatement(sql, db: db) { stmt in
+        return try withCachedStatement(sql) { stmt in
             var b = SQLBinder(stmt: stmt)
-            for lib in activeLibraryIDs { b.text(lib.uuidString) }
-            b.int64(id); b.int64(Int64(limit))
+            b.text(libraryID.uuidString); b.int64(id); b.int64(Int64(limit))
             var out: [AnalysisJob] = []
             try Self.stepRows(stmt, db: db) { raw in
                 var r = SQLRow(stmt: raw)
                 var entry = Self.decodeBaseEntry(&r, uuidCache: &uuidCache, libNameCache: &libNameCache)
                 let jobID = r.int64()
                 var needsEmb = false, needsMus = false
-                if !metadataOnly {
+                if audio != nil {
                     entry.metadata = Self.decodeMetadata(&r, path: entry.path)
                     needsEmb = r.int32() != 0
                     needsMus = r.int32() != 0
@@ -1453,13 +1454,6 @@ public actor SQLiteSearchIndex {
         }
     }
 
-    func pendingEmbeddingEntries(activeLibraryIDs: Set<UUID>, limit: Int = 100) -> [FileEntry] {
-        (try? audioJobs(activeLibraryIDs: activeLibraryIDs, after: 0, limit: limit, embeddings: true, musical: false))?.map(\.entry) ?? []
-    }
-
-    func pendingMusicalAnalysisEntries(activeLibraryIDs: Set<UUID>, limit: Int = 50) -> [FileEntry] {
-        (try? audioJobs(activeLibraryIDs: activeLibraryIDs, after: 0, limit: limit, embeddings: false, musical: true))?.map(\.entry) ?? []
-    }
 
     // MARK: - Acoustic Embedding Store & Compact Float16 Snapshot IO
 

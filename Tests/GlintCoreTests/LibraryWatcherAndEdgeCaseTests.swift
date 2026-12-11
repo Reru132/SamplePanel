@@ -83,6 +83,17 @@ struct LibraryWatcherAndEdgeCaseTests {
         let unregResults = await manager.search(query: "acoustic snare", scope: .currentFolder, currentFolderPath: root.path)
         #expect(unregResults.map(\.name) == ["Warm Snare.aiff"])
 
+        let warm = try #require(listing.files.first { $0.name == "Warm Snare.aiff" })
+        try Data("x".utf8).write(to: sub.appendingPathComponent("Wet Snare.aiff"))
+        try await index.upsertMetadata([FileMetadataRecord(path: warm.path, fileSize: warm.fileSize,
+            mtime: warm.modificationTime, bpm: 123, bpmSource: .filename)])
+        let filtered = await manager.search(query: "acoustic snare -wet type:audio bpm:123",
+                                             scope: .currentFolder, currentFolderPath: root.path)
+        #expect(filtered.map(\.path) == [warm.path])
+        let rejected = await manager.search(query: "acoustic snare -wet type:audio -bpm:123",
+                                             scope: .currentFolder, currentFolderPath: root.path)
+        #expect(rejected.isEmpty)
+
         // Disconnected/non-existent path handled cleanly
         let missingListing = manager.listDirectory(at: "/Volumes/DisconnectedSSD_DoesNotExist/Samples")
         #expect(missingListing.files.isEmpty)

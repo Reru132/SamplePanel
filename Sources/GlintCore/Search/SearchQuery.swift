@@ -464,7 +464,10 @@ public struct SearchQuery: Equatable, Sendable {
 
         for filter in typeFilters where !filter.matches(entry: entry) { return false }
 
-        let meta = metadata ?? entry.metadata
+        return matchesMetadata(metadata ?? entry.metadata)
+    }
+
+    func matchesMetadata(_ meta: FileMetadataRecord?) -> Bool {
         for filter in bpmFilters where !filter.matches(meta?.bpm) { return false }
         for filter in durationFilters where !filter.matches(meta?.duration) { return false }
         for filter in sampleRateFilters where !filter.matches(meta?.sampleRate) { return false }

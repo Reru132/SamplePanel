@@ -584,7 +584,7 @@ struct AcousticAndMusicalAnalysisTests {
                 vectorFloat16Data: Data(repeating: 0x3C, count: AudioFeatureExtractor.expectedDimensions * 2), status: .done)
             let scope = SimilarityScope(libraryIDs: [libID], folder: nil, dimensions: AudioFeatureExtractor.expectedDimensions)
             #expect(try await index.loadCompactSimilaritySnapshot(scope: scope).snapshot.rowCount == 0)
-            #expect(await index.pendingEmbeddingEntries(activeLibraryIDs: [libID]).count == entries.count)
+            #expect(try await index.audioJobs(libraryID: libID, after: 0, limit: 100, embeddings: true, musical: false).count == entries.count)
 
             // Find Similar can generate just its seed and must not admit vectors from another model.
             let partial = try await SimilaritySearchEngine(searchIndex: index).findSimilar(to: first, activeLibraryIDs: [libID], limit: 3)
@@ -594,7 +594,7 @@ struct AcousticAndMusicalAnalysisTests {
 
         let reopenedIndex = try SQLiteSearchIndex(databaseURL: dbURL)
         #expect(await reopenedIndex.embeddingStatus(for: entries[0]) == .done)
-        #expect(await reopenedIndex.pendingEmbeddingEntries(activeLibraryIDs: [libID]).count == 3)
+        #expect(try await reopenedIndex.audioJobs(libraryID: libID, after: 0, limit: 100, embeddings: true, musical: false).count == 3)
         // Background analysis fills the remaining vectors using the same model.
         let engine = SimilaritySearchEngine(searchIndex: reopenedIndex)
         let settings = SettingsStore(storageURL: dir.appendingPathComponent("settings.json"))
@@ -605,7 +605,7 @@ struct AcousticAndMusicalAnalysisTests {
         )
         await coordinator.runFullPassSynchronously(includeEmbeddings: true, includeMusical: false)
 
-        #expect(await reopenedIndex.pendingEmbeddingEntries(activeLibraryIDs: [libID], limit: 16).isEmpty)
+        #expect(try await reopenedIndex.audioJobs(libraryID: libID, after: 0, limit: 16, embeddings: true, musical: false).isEmpty)
         let postSummary = await reopenedIndex.analysisProgressSummary(activeLibraryIDs: [libID])
         #expect(postSummary.embeddingsReadyCount == 4)
         for entry in entries {
@@ -878,9 +878,9 @@ struct AcousticAndMusicalAnalysisTests {
                 vectorFloat16Data: sentinelVec, status: .done)
         })
         try await index.upsertMetadata(allEntries.map(MetadataExtractor.extractFastMetadata(for:)))
-        let pending = await index.pendingMusicalAnalysisEntries(activeLibraryIDs: [libID])
-        #expect(Set(pending.map(\.path)) == Set(allEntries.map(\.path)))
-        #expect(await index.pendingEmbeddingEntries(activeLibraryIDs: [libID]).isEmpty)
+        let pending = try await index.audioJobs(libraryID: libID, after: 0, limit: 50, embeddings: false, musical: true)
+        #expect(Set(pending.map(\.entry.path)) == Set(allEntries.map(\.path)))
+        #expect(try await index.audioJobs(libraryID: libID, after: 0, limit: 100, embeddings: true, musical: false).isEmpty)
 
         let reopened = try SQLiteSearchIndex(databaseURL: dbURL)
         let settings = SettingsStore(storageURL: dir.appendingPathComponent("settings.json"))

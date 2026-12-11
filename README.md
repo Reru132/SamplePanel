@@ -42,3 +42,5 @@ Reru developed SamplePanel for their own music production setup, made the design
 [Music analysis v6: comparison with PR #1](docs/analysis-integration.md) (Japanese)
 
 [Preview, runtime and cache decisions: comparison with PRs #2–#5](docs/preview-integration.md) (Japanese)
+
+[Independent PR evaluation and integration: #6–#18](docs/independent-pr-evaluation.md) (Japanese)

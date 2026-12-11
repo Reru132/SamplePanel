@@ -42,3 +42,5 @@ Reru が自身の音楽制作環境に合わせて個人で開発したツール
 [音楽解析 v6：PR #1 との比較・統合記録](docs/analysis-integration.md)
 
 [試聴・実行環境・キャッシュ方針：PR #2–#5 の比較・統合記録](docs/preview-integration.md)
+
+[未処理 PR #6–#18 の独立評価・統合記録](docs/independent-pr-evaluation.md)

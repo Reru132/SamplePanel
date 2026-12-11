@@ -271,7 +271,8 @@ struct RedesignRegressionTests {
         #expect(summary.totalFiles == 3 && summary.metadataIndexedCount == 3)
         #expect(summary.embeddingsReadyCount == 1 && summary.embeddingsPendingCount == 2)
         #expect(summary.musicalAnalyzedCount == 1 && summary.musicalPendingCount == 2)
-        #expect(Set(await index.pendingMusicalAnalysisEntries(activeLibraryIDs: [libID]).map(\.path)) == [weak.path, raw.path])
+        let pending = try await index.audioJobs(libraryID: libID, after: 0, limit: 50, embeddings: false, musical: true)
+        #expect(Set(pending.map(\.entry.path)) == [weak.path, raw.path])
 
         // In-flight DSP can update the weak guess, but cannot replace strong source tags.
         let commits = [auth, weak].map { file in
