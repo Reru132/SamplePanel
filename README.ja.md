@@ -8,7 +8,7 @@ SamplePanel は、音声サンプルや MIDI ファイルを探して試聴し�
 
 SamplePanel は **Apple シリコン Mac** の最新世代の macOS を対象とし、**macOS 27.0 以降**が必要です。Intel Mac とそれ以前の macOS には対応していません。
 
-[ベータ2のリリース](https://github.com/Reru132/SamplePanel/releases/tag/v0.1.0-beta.2)から `SamplePanel-v0.1.0-beta.2-macos-arm64.zip` をダウンロードして展開し、`SamplePanel.app` を「アプリケーション」フォルダに移して Finder から開いてください。リリースには ZIP の SHA-256 チェックサムファイルも添付しています。変更点は [CHANGELOG](CHANGELOG.md) を参照してください。
+[ベータ3のリリース](https://github.com/Reru132/SamplePanel/releases/tag/v0.1.0-beta.3)から `SamplePanel-v0.1.0-beta.3-macos-arm64.zip` をダウンロードして展開し、`SamplePanel.app` を「アプリケーション」フォルダに移して Finder から開いてください。リリースには ZIP の SHA-256 チェックサムファイルも添付しています。変更点は [CHANGELOG](CHANGELOG.md) を参照してください。
 
 アプリはアドホック署名済みですが、Developer ID 署名と Apple の公証はありません。初回起動時に Gatekeeper によってブロックされることがあります。開発元やアプリを確認できないためにブロックされ、配布元とファイルの完全性を信頼できる場合は、開こうとした後に **システム設定 → プライバシーとセキュリティ → セキュリティ → このまま開く** を選んでください。この項目は約1時間表示されます。求められたら認証し、開くことを確認してください。このアプリだけが例外になり、システム全体の設定は変わりません。管理対象の Mac などで項目が表示されない場合は、Gatekeeper を無効にしないでください。アプリの破損やマルウェアの警告は無視しないでください。詳しくは [Apple の案内](https://support.apple.com/ja-jp/102445)を参照してください。
 

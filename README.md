@@ -8,7 +8,7 @@ SamplePanel is a macOS menu bar app for browsing and auditioning audio samples a
 
 SamplePanel targets current macOS on **Apple silicon** and requires **macOS 27.0 or later**. Intel Macs and earlier macOS releases are not supported.
 
-Download `SamplePanel-v0.1.0-beta.2-macos-arm64.zip` from the [beta.2 release](https://github.com/Reru132/SamplePanel/releases/tag/v0.1.0-beta.2), unzip it, move `SamplePanel.app` to Applications, and try opening it in Finder. The release includes a SHA-256 checksum file. See the [changelog](CHANGELOG.md) for what's new.
+Download `SamplePanel-v0.1.0-beta.3-macos-arm64.zip` from the [beta.3 release](https://github.com/Reru132/SamplePanel/releases/tag/v0.1.0-beta.3), unzip it, move `SamplePanel.app` to Applications, and try opening it in Finder. The release includes a SHA-256 checksum file. See the [changelog](CHANGELOG.md) for what's new.
 
 The app is ad-hoc signed, not Developer ID signed or notarized. Gatekeeper may block the downloaded app on first launch. If macOS blocks it because it can't verify the developer or app, and you trust the download, go to **System Settings → Privacy & Security → Security → Open Anyway** after the failed launch. The option is available for about an hour. Authenticate and confirm if prompted. This makes an exception for this app, not a system-wide change. If the option is unavailable (for example, on a managed Mac), don't disable Gatekeeper. Don't bypass warnings that the app is damaged or contains malware. See [Apple's instructions](https://support.apple.com/en-us/102445).
 

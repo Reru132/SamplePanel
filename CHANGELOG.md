@@ -1,5 +1,18 @@
 # Changelog
 
+## [v0.1.0-beta.3](https://github.com/Reru132/SamplePanel/releases/tag/v0.1.0-beta.3)
+
+App version `0.1.0`, build `3`. Requires macOS 27.0 or later on Apple silicon, unchanged from beta.2.
+
+- **Background analysis:** Uses the existing SQLite indexes to read pending jobs per library without scanning completed rows. Also avoids duplicate analysis requests after a library rescan.
+- **Acoustic similarity:** In small folders, a warm library snapshot can now score just the folder's files. Exact scoring uses bounded batches while keeping the existing embedding model, scores, and ranking rules.
+- **Folder search:** When searching an unregistered folder, the app no longer repeats keyword and type checks after loading metadata.
+- **Update from beta.2:** Keeps the existing search index and analysis caches. No cache rebuild or reanalysis is required for the update.
+
+日本語: 解析待ちの少ないライブラリでキューの確認を高速化し、小さいフォルダの類似検索では必要な候補だけを採点するようにしました。ベータ2の索引と解析キャッシュはそのまま使えます。[PR #6–#18 の独立評価・統合記録](docs/independent-pr-evaluation.md)に、採否、計測結果、残る制約をまとめました。
+
+[Compare beta.2 to beta.3](https://github.com/Reru132/SamplePanel/compare/v0.1.0-beta.2...v0.1.0-beta.3)
+
 ## [v0.1.0-beta.2](https://github.com/Reru132/SamplePanel/releases/tag/v0.1.0-beta.2)
 
 App version `0.1.0`, build `2`. Requires macOS 27.0 or later on Apple silicon, unchanged from beta.1.
